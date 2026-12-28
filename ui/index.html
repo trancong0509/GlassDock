@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GlassDock</title>
+  <link rel="icon" type="image/png" href="http://glassdock.localhost/app-icon.png" />
+  <link rel="stylesheet" href="http://glassdock.localhost/styles.css" />
+</head>
+<body>
+  <!-- ================= TOP MENU BAR (MUELLE MACOS STYLE) ================= -->
+  <div id="top-menubar" class="glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content top-menubar-inner">
+      <div id="topbar-left" class="topbar-left">
+        <button id="btn-topbar-brand" class="topbar-brand-btn" title="Open Launchpad"></button>
+        <span id="topbar-active-app" class="topbar-active-app">Desktop</span>
+      </div>
+      <div class="topbar-center-notch-gap" aria-hidden="true"></div>
+    </div>
+  </div>
+
+  <!-- ================= BOTTOM FLOATING SHELL ================= -->
+  <div id="bottom-shell">
+    <!-- Left Pill: Weather + Mini Media -->
+    <div id="left-pill" class="glass-surface">
+      <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+      <div class="glass-glaze"></div>
+      <div class="glass-content left-pill-inner">
+        <button id="btn-weather-chip" class="weather-chip-btn" title="Weather Forecast">
+          <span id="weather-chip-icon"></span>
+          <span id="weather-chip-temp" class="tabular">21°C</span>
+        </button>
+        <div id="left-pill-sep" class="pill-sep" style="display:none"></div>
+        <div id="media-mini" class="media-mini hidden">
+          <button id="btn-media-mini" class="media-mini-trigger" title="Now Playing">
+            <div id="media-mini-art" class="media-mini-art"></div>
+            <div class="media-mini-meta">
+              <div id="media-mini-title" class="media-mini-title">No Media</div>
+              <div id="media-mini-artist" class="media-mini-artist"></div>
+            </div>
+          </button>
+          <div class="media-mini-controls">
+            <button id="btn-mini-prev" class="mini-ctrl-btn" title="Previous"></button>
+            <button id="btn-mini-play" class="mini-ctrl-btn" title="Play / Pause"></button>
+            <button id="btn-mini-next" class="mini-ctrl-btn" title="Next"></button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Center Floating Magnification Dock -->
+    <div id="dock-wrapper">
+      <div id="dock-tooltip"></div>
+      <div id="dock-bar">
+        <div id="dock-bar-bg" class="glass-surface">
+          <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+          <div class="glass-glaze"></div>
+        </div>
+        <div id="dock-items-track"></div>
+        <button id="dock-weather-card" class="dock-weather-card weather-sky-clear-day" title="Weather Forecast">
+          <div class="dwc-meta">
+            <div id="dwc-city" class="dwc-city">Ha Noi</div>
+            <div id="dwc-cond" class="dwc-cond">Clear</div>
+          </div>
+          <div id="dwc-temp" class="dwc-temp tabular">21°</div>
+          <div id="dwc-icon" class="dwc-icon"></div>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right Pill (Classic bottom-right OR docked seamlessly into Top Menu Bar in Muelle style) -->
+  <div id="right-pill" class="glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content right-pill-inner">
+      <button id="btn-tray-overflow" class="tray-btn" title="System Tray & Overflow Icons"></button>
+      <div id="tray-pinned-icons" class="tray-pinned-icons"></div>
+      <div id="tray-status-icons" class="tray-status-icons"></div>
+      <button id="btn-ime-mode" class="tray-btn tray-ime-btn hidden" title="Japanese IME Mode (Click: toggle あ/A, Right-click: all modes)">あ</button>
+      <button id="btn-input-lang" class="tray-btn tray-lang-btn" title="Input Language & IME (Click: menu, Right-click: cycle)">ENG</button>
+      <button id="btn-audio" class="tray-btn" title="Volume & Audio Devices (Scroll to adjust)"></button>
+      <button id="btn-clock" class="tray-btn tray-clock-btn" title="Calendar & Lunar Calendar">
+        <span id="clock-time" class="clock-time tabular">00:00</span>
+        <span id="clock-date" class="clock-date tabular">Sat 26/12/2026</span>
+      </button>
+      <button id="btn-quick" class="tray-btn" title="Quick Settings"></button>
+      <button id="btn-notif" class="tray-btn" title="Notifications"></button>
+    </div>
+  </div>
+
+  <!-- ================= FLOATING FLYOUT CARDS ================= -->
+
+  <!-- 1. Calendar + Lunar Calendar Flyout -->
+  <div id="flyout-calendar" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content cal-layout">
+      <div class="cal-left-card">
+        <div>
+          <div id="cal-left-weekday" class="cal-weekday">FRIDAY</div>
+          <div id="cal-left-day" class="cal-big-day tabular">18</div>
+          <div id="cal-left-monthyear" class="cal-month-year">December 2026</div>
+          <div class="cal-lunar-meta">
+            <div id="cal-left-lunar">Lunar 10/11</div>
+            <div id="cal-left-zodiac">Year of the Horse</div>
+          </div>
+        </div>
+        <div>
+          <div class="cal-left-divider"></div>
+          <div id="cal-left-tet" class="cal-tet-countdown">50 days until Lunar New Year</div>
+        </div>
+      </div>
+      <div class="cal-right-panel">
+        <div class="cal-header">
+          <div id="cal-grid-title" class="cal-header-title">December 2026</div>
+          <div class="cal-nav-group">
+            <button id="btn-cal-today" class="cal-today-btn" style="display:none">Today</button>
+            <button id="btn-cal-prev" class="cal-nav-btn" title="Previous Month"></button>
+            <button id="btn-cal-next" class="cal-nav-btn" title="Next Month"></button>
+          </div>
+        </div>
+        <div class="cal-weekdays-row">
+          <div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div>
+        </div>
+        <div id="cal-grid" class="cal-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Quick Settings / Control Center Flyout -->
+  <div id="flyout-quick" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div id="qs-grid" class="qs-grid"></div>
+      <div class="qs-sliders">
+        <div class="qs-slider-row">
+          <button id="qs-bright-icon" class="slider-icon-btn" title="Display Brightness"></button>
+          <div class="glass-range-wrap">
+            <input id="qs-bright-range" type="range" min="0" max="100" value="80" class="glass-range" />
+          </div>
+        </div>
+        <div class="qs-slider-row">
+          <button id="qs-vol-icon" class="slider-icon-btn" title="Mute / Unmute"></button>
+          <div class="glass-range-wrap">
+            <input id="qs-vol-range" type="range" min="0" max="100" value="50" class="glass-range" />
+          </div>
+          <button id="qs-settings-btn" class="slider-icon-btn" title="GlassDock Configs"></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Volume / Audio Output Device Flyout -->
+  <div id="flyout-audio" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div class="audio-top-row">
+        <button id="audio-mute-btn" class="slider-icon-btn" title="Mute / Unmute"></button>
+        <div class="glass-range-wrap">
+          <input id="audio-vol-range" type="range" min="0" max="100" value="50" class="glass-range" />
+        </div>
+        <div id="audio-vol-num" class="audio-vol-num tabular">50</div>
+      </div>
+      <div class="flyout-divider"></div>
+      <div id="audio-output-label" class="audio-section-title">Output device</div>
+      <div id="audio-device-list" class="audio-device-list"></div>
+      <div class="flyout-divider"></div>
+      <button id="btn-more-sound" class="audio-footer-btn">
+        <span id="more-sound-text">More sound settings</span>
+        <span id="more-sound-chev"></span>
+      </button>
+    </div>
+  </div>
+
+  <!-- 4. Expanded Media Player Flyout -->
+  <div id="flyout-media" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div class="media-flyout-head">
+        <div id="media-flyout-art" class="media-flyout-art"></div>
+        <div class="media-flyout-info">
+          <div id="media-flyout-app" class="media-flyout-app">Media</div>
+          <div id="media-flyout-title" class="media-flyout-title">Nothing Playing</div>
+          <div id="media-flyout-artist" class="media-flyout-artist">Start playback in any app</div>
+        </div>
+      </div>
+      <div class="glass-range-wrap">
+        <input id="media-seek-range" type="range" min="0" max="100" value="0" class="glass-range" />
+      </div>
+      <div class="media-progress-times tabular">
+        <span id="media-time-cur">0:00</span>
+        <span id="media-time-dur">0:00</span>
+      </div>
+      <div class="media-flyout-controls">
+        <button id="btn-media-prev" class="media-big-btn" title="Previous"></button>
+        <button id="btn-media-play" class="media-big-btn primary" title="Play / Pause"></button>
+        <button id="btn-media-next" class="media-big-btn" title="Next"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Weather Forecast Flyout -->
+  <div id="flyout-weather" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div class="weather-head-row">
+        <div id="weather-city" class="weather-city">Ha Noi</div>
+        <button id="btn-weather-refresh" class="weather-refresh-btn" title="Refresh Weather"></button>
+      </div>
+      <div class="weather-main-row">
+        <div id="weather-big-temp" class="weather-big-temp tabular">21°C</div>
+        <div class="weather-cond-col">
+          <div id="weather-cond-text" class="weather-cond-text">cloudy</div>
+          <div id="weather-hl-text" class="weather-hl-text tabular">C:23°C T:17°C</div>
+        </div>
+      </div>
+      <div id="weather-hourly-row" class="weather-hourly-row"></div>
+    </div>
+  </div>
+
+  <!-- 6. Tray Overflow & Live System Stats Popover -->
+  <div id="flyout-tray" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div class="tray-apps-head">
+        <span class="tray-section-title">System Tray</span>
+        <button id="btn-tray-pin-mode" class="tray-pin-mode-btn" title="Choose which tray icons stay visible on the dock bar">Pin to bar</button>
+      </div>
+      <div id="tray-overflow-grid" class="tray-overflow-grid"></div>
+      <div class="flyout-divider"></div>
+      <div class="tray-stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">CPU</div>
+          <div id="stat-cpu" class="stat-val tabular">0%</div>
+          <div class="stat-sub">Processor load</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">RAM</div>
+          <div id="stat-ram" class="stat-val tabular">0%</div>
+          <div id="stat-ram-sub" class="stat-sub tabular">0 / 0 GB</div>
+        </div>
+      </div>
+      <div class="menu-list">
+        <button id="btn-tray-configs" class="menu-row-btn"><span>GlassDock Configs</span><span>⚙</span></button>
+        <button id="btn-tray-toggle-taskbar" class="menu-row-btn"><span id="lbl-toggle-taskbar">Hide Windows Taskbar</span></button>
+        <button id="btn-tray-taskmgr" class="menu-row-btn"><span>Task Manager</span></button>
+        <button id="btn-tray-winsettings" class="menu-row-btn"><span>Windows Settings</span></button>
+        <div class="flyout-divider"></div>
+        <button id="btn-tray-quit" class="menu-row-btn danger"><span>Quit GlassDock</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. Notification Popover -->
+  <div id="flyout-notif" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <span style="font-size:13.5px;font-weight:600">Notifications</span>
+        <button id="btn-open-action-center" class="cfg-btn" style="height:26px;font-size:11.5px;padding:0 10px">Action Center</button>
+      </div>
+      <div id="notif-list" style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto"></div>
+    </div>
+  </div>
+
+  <!-- 8. Keyboard Language & Japanese IME Mode Flyout -->
+  <div id="flyout-ime" class="flyout glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div class="glass-content">
+      <div id="ime-modes-section">
+        <div class="audio-section-title">Japanese IME Mode</div>
+        <div id="ime-mode-list" class="ime-mode-list"></div>
+        <div class="flyout-divider"></div>
+      </div>
+      <div class="audio-section-title">Keyboard Language</div>
+      <div id="ime-lang-list" class="ime-lang-list"></div>
+    </div>
+  </div>
+
+  <!-- Floating Glass Context Menu -->
+  <div id="context-menu" class="glass-surface">
+    <div class="glass-bg-clip"><div class="glass-wall-img"></div></div>
+    <div class="glass-glaze"></div>
+    <div id="context-menu-items" class="glass-content"></div>
+  </div>
+
+  <!-- ================= FULLSCREEN LAUNCHPAD OVERLAY ================= -->
+  <div id="launchpad-overlay">
+    <div class="lp-backdrop-wall"></div>
+    <div class="lp-backdrop-tint"></div>
+    <div class="lp-shell" id="lp-shell">
+      <div class="lp-top-bar">
+        <div></div>
+        <div class="lp-search-wrap">
+          <span id="lp-search-icon" style="color:rgba(255,255,255,0.52);display:flex"></span>
+          <input id="lp-search-input" type="text" placeholder="Search apps" autocomplete="off" spellcheck="false" />
+          <button id="lp-search-clear" class="lp-search-clear" title="Clear">×</button>
+        </div>
+        <div class="lp-actions-right">
+          <button id="btn-lp-sort" class="lp-action-btn"><span id="icon-lp-sort"></span><span id="lbl-lp-sort">Sort by</span></button>
+          <button id="btn-lp-add" class="lp-action-btn"><span id="icon-lp-add"></span><span>Add Apps</span></button>
+          <button id="btn-lp-configs" class="lp-action-btn"><span id="icon-lp-cfg"></span><span>Configs</span></button>
+        </div>
+      </div>
+
+      <div id="lp-categories" class="lp-categories"></div>
+
+      <div class="lp-grid-viewport" id="lp-grid-viewport">
+        <div id="lp-grid" class="lp-grid"></div>
+      </div>
+
+      <div class="lp-bottom-bar">
+        <div class="lp-brand-ver"><span>GlassDock</span><span class="lp-ver-tag">v1.0.0</span></div>
+        <div id="lp-dots" class="lp-dots"></div>
+        <div class="lp-corner-controls">
+          <button id="btn-lp-bottom-settings" class="lp-circle-btn" title="Configs"></button>
+          <button id="btn-lp-power" class="lp-circle-btn" title="Power"></button>
+          <div id="power-popover" class="power-popover">
+            <button class="menu-row-btn" data-power="lock"><span>Lock Screen</span></button>
+            <button class="menu-row-btn" data-power="sleep"><span>Sleep</span></button>
+            <button class="menu-row-btn" data-power="signout"><span>Sign Out</span></button>
+            <div class="flyout-divider"></div>
+            <button class="menu-row-btn danger" data-power="restart"><span>Restart</span></button>
+            <button class="menu-row-btn danger" data-power="shutdown"><span>Shut Down</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sort-popover">
+      <button class="menu-row-btn" data-sort="name_asc"><span>Name (A → Z)</span></button>
+      <button class="menu-row-btn" data-sort="name_desc"><span>Name (Z → A)</span></button>
+      <button class="menu-row-btn" data-sort="most_used"><span>Most Used</span></button>
+      <button class="menu-row-btn" data-sort="category"><span>Category</span></button>
+    </div>
+  </div>
+
+  <!-- ================= CONFIGS & PROMPT MODAL ================= -->
+  <div id="modal-backdrop">
+    <div id="configs-modal" style="display:none">
+      <div class="modal-header">
+        <div class="modal-title" style="display:flex;align-items:center;gap:8px"><img src="http://glassdock.localhost/app-icon.png" alt="" style="width:22px;height:22px;border-radius:6px" /><span>GlassDock Configs</span></div>
+        <button id="btn-close-configs" class="modal-close-btn">×</button>
+      </div>
+      <div class="modal-tabs" id="cfg-tabs">
+        <button class="modal-tab active" data-tab="appearance">Appearance</button>
+        <button class="modal-tab" data-tab="behavior">Behavior</button>
+        <button class="modal-tab" data-tab="weather">Weather</button>
+        <button class="modal-tab" data-tab="system">Apps & System</button>
+      </div>
+      <div id="cfg-modal-body" class="modal-body"></div>
+    </div>
+
+    <div id="prompt-dialog">
+      <div id="prompt-title" style="font-size:15px;font-weight:600"></div>
+      <div id="prompt-desc" style="font-size:12.5px;color:var(--text-secondary)"></div>
+      <div id="prompt-inputs"></div>
+      <div class="prompt-actions">
+        <button id="btn-prompt-cancel" class="cfg-btn">Cancel</button>
+        <button id="btn-prompt-ok" class="cfg-btn primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Banner -->
+  <div id="toast-pill"></div>
+
+  <script src="http://glassdock.localhost/icons.js"></script>
+  <script src="http://glassdock.localhost/app.js"></script>
+</body>
+</html>

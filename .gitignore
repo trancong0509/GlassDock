@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target/
+crates/*/target/
+
+# Local packaged binaries (distributed via GitHub Releases)
+/dist/
+/release/
+
+# Debug symbols, logs & OS metadata
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
