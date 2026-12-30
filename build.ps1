@@ -1,7 +1,7 @@
 param(
     [ValidateSet("test", "check", "debug", "release", "package")]
     [string]$Mode = "release",
-    [string]$Version = "v1.0.0"
+    [string]$Version = "v1.0.1"
 )
 
 $ErrorActionPreference = "Stop"

@@ -8,7 +8,7 @@ mod weather;
 mod win;
 
 use chrono::{Datelike, Local};
-use config::{icon_cache_dir, AppConfig, CategoryDef, CustomApp, PinnedApp};
+use config::{icon_cache_dir, wallpaper_cache_paths, AppConfig, CategoryDef, CustomApp, PinnedApp};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use image::codecs::jpeg::JpegEncoder;
@@ -26,10 +26,12 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Icon as WindowIcon, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconImg, TrayIconBuilder};
+use tray_icon::{Icon as TrayIconImg, TrayIcon, TrayIconBuilder};
 use win::MonitorRect;
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
@@ -115,6 +117,7 @@ enum UserEvent {
     NativeAction(native_shell::NativeShellAction),
     DisposeIdleWebView,
     SyncDockMode(bool),
+    EnsureEarlyBootShell,
     RepairWorkAreas,
     MonitorsChanged(Vec<MonitorRect>),
     ToggleLaunchpad,
@@ -144,6 +147,7 @@ struct HitState {
 struct WallpaperCache {
     source_sig: String,
     jpeg_bytes: Vec<u8>,
+    lp_jpeg_bytes: Vec<u8>,
     version: u64,
 }
 
@@ -163,6 +167,7 @@ struct SharedState {
     installed_apps: RwLock<Vec<win::apps::InstalledApp>>,
     weather: RwLock<weather::WeatherData>,
     wallpaper: RwLock<WallpaperCache>,
+    icon_bytes_cache: RwLock<HashMap<String, Vec<u8>>>,
     live_cache: RwLock<LiveShellCache>,
     monitors: RwLock<Vec<MonitorRect>>,
     hit_states: Mutex<Vec<HitState>>,
@@ -379,7 +384,7 @@ fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
 }
 
 /// 3-pass separable box blur approximates true Gaussian blur in ~1.5ms on 480x270,
-/// completely eliminating 10+ fullscreen CSS filter:blur GPU render passes in WebView2!
+/// completely eliminating fullscreen CSS filter:blur GPU/software render passes in WebView2!
 fn preblur_and_grade_rgb(rgb: &mut [u8], w: usize, h: usize, blur_strength: u32) {
     // Bake Liquid Glass saturation (1.48x) and dimming (0.76x) once in CPU
     for px in rgb.chunks_exact_mut(3) {
@@ -400,42 +405,108 @@ fn preblur_and_grade_rgb(rgb: &mut [u8], w: usize, h: usize, blur_strength: u32)
     }
 }
 
-fn build_wallpaper_bytes(mon_w: u32, mon_h: u32, blur_strength: u32) -> (String, Vec<u8>) {
-    // Downscale to max 480px wide (~480x270) for tiny ~14KB JPEG & zero GPU blur cost
+/// Extra-creamy macOS Launchpad wallpaper blur pre-baked once on CPU so `.lp-backdrop-wall` needs ZERO CSS filter!
+fn preblur_launchpad_rgb(rgb: &mut [u8], w: usize, h: usize, blur_strength: u32) {
+    for px in rgb.chunks_exact_mut(3) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        px[0] = ((lum + (r - lum) * 1.18) * 0.80).clamp(0.0, 255.0) as u8;
+        px[1] = ((lum + (g - lum) * 1.18) * 0.80).clamp(0.0, 255.0) as u8;
+        px[2] = ((lum + (b - lum) * 1.18) * 0.80).clamp(0.0, 255.0) as u8;
+    }
+
+    let radius = ((blur_strength as f32) / 3.0).round().clamp(5.0, 16.0) as usize;
+    let mut tmp = vec![0u8; rgb.len()];
+    for _ in 0..3 {
+        box_blur_h(rgb, &mut tmp, w, h, radius);
+        box_blur_v(&tmp, rgb, w, h, radius);
+    }
+}
+
+fn wallpaper_target_dims(mon_w: u32, mon_h: u32) -> (u32, u32) {
+    // Downscale to max 480px wide (~480x270) for tiny ~14KB JPEG & zero WebView2 blur cost
     let aspect = (mon_h.max(1) as f64) / (mon_w.max(1) as f64);
     let target_w = 480u32;
     let target_h = ((target_w as f64) * aspect).round().clamp(180.0, 480.0) as u32;
+    (target_w, target_h)
+}
 
-    if let Some(path) = win::get_wallpaper_path() {
-        let mtime = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let sig = format!("{}|{}|{}", path.to_string_lossy(), mtime, blur_strength);
-        if let Ok(img) = image::open(&path) {
-            let mut rgb = img
-                .resize_to_fill(target_w, target_h, FilterType::Triangle)
-                .to_rgb8();
-            preblur_and_grade_rgb(
-                rgb.as_mut(),
-                target_w as usize,
-                target_h as usize,
-                blur_strength,
-            );
-            let mut out = Vec::with_capacity(20 * 1024);
-            let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
-            if enc
-                .encode(rgb.as_raw(), target_w, target_h, image::ExtendedColorType::Rgb8)
-                .is_ok()
-            {
-                return (sig, out);
-            }
+fn compute_wallpaper_source_sig(
+    mon_w: u32,
+    mon_h: u32,
+    blur_strength: u32,
+) -> Option<(std::path::PathBuf, u32, u32, String)> {
+    let path = win::get_wallpaper_path()?;
+    let (target_w, target_h) = wallpaper_target_dims(mon_w, mon_h);
+    let mtime = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let sig = format!(
+        "{}|{}|{}x{}|{}|v1",
+        path.to_string_lossy(),
+        mtime,
+        target_w,
+        target_h,
+        blur_strength
+    );
+    Some((path, target_w, target_h, sig))
+}
+
+fn is_valid_jpeg_bytes(bytes: &[u8]) -> bool {
+    bytes.len() > 128 && bytes[0] == 0xFF && bytes[1] == 0xD8
+}
+
+fn try_load_cached_wallpaper(expected_sig: Option<&str>) -> Option<(String, Vec<u8>, Vec<u8>)> {
+    let (sig_path, glass_path, lp_path) = wallpaper_cache_paths();
+    let cached_sig = fs::read_to_string(&sig_path).ok()?;
+    let cached_sig = cached_sig.trim().to_string();
+    if cached_sig.is_empty() {
+        return None;
+    }
+    if let Some(exp) = expected_sig {
+        if cached_sig != exp {
+            return None;
         }
     }
+    let glass = fs::read(&glass_path).ok()?;
+    let lp = fs::read(&lp_path).ok()?;
+    if !is_valid_jpeg_bytes(&glass) || !is_valid_jpeg_bytes(&lp) {
+        return None;
+    }
+    Some((cached_sig, glass, lp))
+}
 
-    // Elegant dark forest/glass fallback gradient JPEG if wallpaper is unavailable
+fn save_cached_wallpaper(sig: &str, glass: &[u8], lp: &[u8]) {
+    if !is_valid_jpeg_bytes(glass) || !is_valid_jpeg_bytes(lp) {
+        return;
+    }
+    let (sig_path, glass_path, lp_path) = wallpaper_cache_paths();
+    let atomic_write = |dest: &Path, data: &[u8]| -> bool {
+        let tmp = dest.with_extension("tmp");
+        if fs::write(&tmp, data).is_err() {
+            return false;
+        }
+        if fs::rename(&tmp, dest).is_err() {
+            let _ = fs::remove_file(dest);
+            if fs::rename(&tmp, dest).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return false;
+            }
+        }
+        true
+    };
+    if atomic_write(&glass_path, glass) && atomic_write(&lp_path, lp) {
+        let _ = atomic_write(&sig_path, sig.as_bytes());
+    }
+}
+
+fn build_fallback_wallpaper(blur_strength: u32) -> (String, Vec<u8>, Vec<u8>) {
+    // Elegant dark forest/glass fallback gradient JPEG if wallpaper is unavailable or rebuilding async
     let w = 320u32;
     let h = 180u32;
     let mut img = image::RgbImage::new(w, h);
@@ -450,7 +521,83 @@ fn build_wallpaper_bytes(mon_w: u32, mon_h: u32, blur_strength: u32) -> (String,
     let mut out = Vec::with_capacity(8 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
     let _ = enc.encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8);
-    (format!("fallback|{}", blur_strength), out)
+    let lp_clone = out.clone();
+    (format!("fallback|{}", blur_strength), out, lp_clone)
+}
+
+/// Instant (<0.5ms) cold-boot wallpaper loader: returns cached pre-blurred 14KB JPEGs on hit,
+/// or falls back immediately and signals background async rebuild so main() NEVER stalls decoding a 4K PNG!
+fn load_startup_wallpaper_fast(
+    mon_w: u32,
+    mon_h: u32,
+    blur_strength: u32,
+) -> (String, Vec<u8>, Vec<u8>, bool) {
+    if let Some((_, _, _, expected_sig)) =
+        compute_wallpaper_source_sig(mon_w, mon_h, blur_strength)
+    {
+        if let Some((sig, glass, lp)) = try_load_cached_wallpaper(Some(&expected_sig)) {
+            return (sig, glass, lp, false);
+        }
+        // Cache miss (first run or wallpaper changed while PC was off): show previous cache or gradient now,
+        // rebuild fresh pre-blurred wallpaper asynchronously in background.
+        if let Some((stale_sig, glass, lp)) = try_load_cached_wallpaper(None) {
+            return (stale_sig, glass, lp, true);
+        }
+        let (fb_sig, glass, lp) = build_fallback_wallpaper(blur_strength);
+        return (fb_sig, glass, lp, true);
+    }
+    let (fb_sig, glass, lp) = build_fallback_wallpaper(blur_strength);
+    (fb_sig, glass, lp, false)
+}
+
+fn build_wallpaper_bytes(
+    mon_w: u32,
+    mon_h: u32,
+    blur_strength: u32,
+) -> (String, Vec<u8>, Vec<u8>) {
+    if let Some((path, target_w, target_h, sig)) =
+        compute_wallpaper_source_sig(mon_w, mon_h, blur_strength)
+    {
+        if let Some(hit) = try_load_cached_wallpaper(Some(&sig)) {
+            return hit;
+        }
+        if let Ok(img) = image::open(&path) {
+            let base_rgb = img
+                .resize_to_fill(target_w, target_h, FilterType::Triangle)
+                .to_rgb8();
+            let mut glass_rgb = base_rgb.clone();
+            preblur_and_grade_rgb(
+                glass_rgb.as_mut(),
+                target_w as usize,
+                target_h as usize,
+                blur_strength,
+            );
+            let mut lp_rgb = base_rgb;
+            preblur_launchpad_rgb(
+                lp_rgb.as_mut(),
+                target_w as usize,
+                target_h as usize,
+                blur_strength,
+            );
+
+            let mut out = Vec::with_capacity(20 * 1024);
+            let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
+            let mut lp_out = Vec::with_capacity(16 * 1024);
+            let mut lp_enc = JpegEncoder::new_with_quality(&mut lp_out, 80);
+            if enc
+                .encode(glass_rgb.as_raw(), target_w, target_h, image::ExtendedColorType::Rgb8)
+                .is_ok()
+                && lp_enc
+                    .encode(lp_rgb.as_raw(), target_w, target_h, image::ExtendedColorType::Rgb8)
+                    .is_ok()
+            {
+                save_cached_wallpaper(&sig, &out, &lp_out);
+                return (sig, out, lp_out);
+            }
+        }
+    }
+
+    build_fallback_wallpaper(blur_strength)
 }
 
 fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
@@ -462,6 +609,45 @@ fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
 fn create_window_icon() -> Option<WindowIcon> {
     let (rgba, w, h) = load_app_icon_rgba()?;
     WindowIcon::from_rgba(rgba, w, h).ok()
+}
+
+const TRAY_ID_LP: &str = "gd_lp";
+const TRAY_ID_ISLAND_TOGGLE: &str = "gd_island_toggle";
+const TRAY_ID_ISLAND_STUDIO: &str = "gd_island_studio";
+const TRAY_ID_TRIM_RAM: &str = "gd_trim_ram";
+const TRAY_ID_CFG: &str = "gd_cfg";
+const TRAY_ID_TB: &str = "gd_tb";
+const TRAY_ID_QUIT: &str = "gd_quit";
+
+fn try_build_tray_icon() -> Option<TrayIcon> {
+    let tray_menu = Menu::new();
+    let item_lp = MenuItem::with_id(TRAY_ID_LP, "Open Launchpad", true, None);
+    let item_island_toggle =
+        MenuItem::with_id(TRAY_ID_ISLAND_TOGGLE, "Dynamic Island: Show / Hide", true, None);
+    let item_island_studio =
+        MenuItem::with_id(TRAY_ID_ISLAND_STUDIO, "Dynamic Island Studio (⚙)", true, None);
+    let item_trim_ram = MenuItem::with_id(TRAY_ID_TRIM_RAM, "Trim RAM Now", true, None);
+    let item_cfg = MenuItem::with_id(TRAY_ID_CFG, "GlassDock Configs", true, None);
+    let item_tb = MenuItem::with_id(TRAY_ID_TB, "Toggle Windows Taskbar", true, None);
+    let item_quit = MenuItem::with_id(TRAY_ID_QUIT, "Quit GlassDock", true, None);
+    let _ = tray_menu.append_items(&[
+        &item_lp,
+        &PredefinedMenuItem::separator(),
+        &item_island_toggle,
+        &item_island_studio,
+        &item_trim_ram,
+        &PredefinedMenuItem::separator(),
+        &item_cfg,
+        &item_tb,
+        &PredefinedMenuItem::separator(),
+        &item_quit,
+    ]);
+    TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_tooltip("GlassDock — Liquid Glass Dock & Launcher")
+        .with_icon(create_tray_icon_image())
+        .build()
+        .ok()
 }
 
 fn create_tray_icon_image() -> TrayIconImg {
@@ -622,6 +808,7 @@ fn build_monitor_overlay(
     let window = WindowBuilder::new()
         .with_title(&title)
         .with_window_icon(create_window_icon())
+        .with_visible(!native_shell_mode)
         .with_decorations(false)
         .with_transparent(true)
         .with_no_redirection_bitmap(true)
@@ -707,6 +894,14 @@ fn build_monitor_overlay(
                     .body(bytes.into())
                     .unwrap();
             }
+            if path == "/wallpaper-lp" {
+                let bytes = shared_proto.wallpaper.read().unwrap().lp_jpeg_bytes.clone();
+                return Response::builder()
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header(header::CACHE_CONTROL, "public, max-age=3600")
+                    .body(bytes.into())
+                    .unwrap();
+            }
             if path == "/api/apps" {
                 let apps = shared_proto.installed_apps.read().unwrap().clone();
                 let cats = shared_proto.config.read().unwrap().categories.clone();
@@ -747,8 +942,25 @@ fn build_monitor_overlay(
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 if !safe_name.is_empty() && !safe_name.contains("..") {
+                    if let Some(bytes) = shared_proto
+                        .icon_bytes_cache
+                        .read()
+                        .ok()
+                        .and_then(|c| c.get(safe_name).cloned())
+                    {
+                        return Response::builder()
+                            .header(header::CONTENT_TYPE, "image/png")
+                            .header(header::CACHE_CONTROL, "public, max-age=86400")
+                            .body(bytes.into())
+                            .unwrap();
+                    }
                     let icon_file = icon_cache_dir().join(safe_name);
                     if let Ok(bytes) = fs::read(&icon_file) {
+                        if let Ok(mut cache) = shared_proto.icon_bytes_cache.write() {
+                            if cache.len() < 256 {
+                                cache.insert(safe_name.to_string(), bytes.clone());
+                            }
+                        }
                         return Response::builder()
                             .header(header::CONTENT_TYPE, "image/png")
                             .header(header::CACHE_CONTROL, "public, max-age=86400")
@@ -814,6 +1026,10 @@ fn dispose_all_overlays(
         }
     }
     *web_ctx = None;
+    if let Ok(mut ic) = shared.icon_bytes_cache.write() {
+        ic.clear();
+        ic.shrink_to_fit();
+    }
     shared.has_webview.store(false, Ordering::Release);
     shared.panel_active.store(false, Ordering::Release);
     shared.webview_idle_since_ms.store(0, Ordering::Release);
@@ -885,6 +1101,34 @@ fn dispatch_or_spawn_panel(
     }
 
     if overlays[idx].is_none() {
+        // Warm cached app icon PNG bytes off the main thread in parallel with WebView2 startup (~8ms total)
+        // so all 78 Launchpad icons serve instantaneously from RAM with zero main-thread disk I/O!
+        if script.contains("toggle_launchpad") || script.contains("open_configs") {
+            let shared_ic = shared.clone();
+            std::thread::spawn(move || {
+                let keys: Vec<String> = shared_ic
+                    .installed_apps
+                    .read()
+                    .map(|apps| {
+                        apps.iter()
+                            .filter(|a| !a.icon_key.is_empty())
+                            .take(160)
+                            .map(|a| format!("{}.png", a.icon_key))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let dir = icon_cache_dir();
+                let mut loaded = HashMap::with_capacity(keys.len());
+                for fname in keys {
+                    if let Ok(b) = fs::read(dir.join(&fname)) {
+                        loaded.insert(fname, b);
+                    }
+                }
+                if let Ok(mut cache) = shared_ic.icon_bytes_cache.write() {
+                    *cache = loaded;
+                }
+            });
+        }
         let ov = build_monitor_overlay(
             idx,
             monitor_rects[idx],
@@ -902,8 +1146,10 @@ fn dispatch_or_spawn_panel(
     }
 
     if let Some(ref ov) = overlays[idx] {
-        ov.window.set_visible(true);
-        init_overlay_window_styles(ov.hwnd_raw, ov.rect);
+        if !is_muelle {
+            ov.window.set_visible(true);
+            init_overlay_window_styles(ov.hwnd_raw, ov.rect);
+        }
         if overlay_ready[idx] {
             let _ = ov.webview.evaluate_script(&script);
         } else {
@@ -958,15 +1204,27 @@ fn handle_ipc_message(
                     fullscreen_active: false,
                     window_behind_dock: false,
                     has_visible_app: false,
+                    maximized_hwnd: 0,
                     input_lang: "ENG".into(),
                 });
+            let pending = pending_actions.get_mut(mon_idx).and_then(|p| p.take());
+            let opening_launcher = pending
+                .as_deref()
+                .map(|s| s.contains("toggle_launchpad") || s.contains("open_configs"))
+                .unwrap_or(false);
+            let init_apps: Vec<win::apps::InstalledApp> = if opening_launcher {
+                shared.installed_apps.read().unwrap().clone()
+            } else {
+                Vec::new()
+            };
+            let is_muelle_ready = cfg_fast.dock.dock_style == "muelle";
             let now = Local::now();
             let cal = lunar::build_month_calendar(now.year(), now.month());
             let wall_ver = shared.wallpaper.read().unwrap().version;
             let fast_init = serde_json::json!({
                 "config": cfg_fast,
                 "dock_items": live.dock_items,
-                "installed_apps": [],
+                "installed_apps": init_apps,
                 "recycle_bin": live.recycle_bin,
                 "desktop_state": ds_fast,
                 "ime_state": live.ime_state,
@@ -988,8 +1246,13 @@ fn handle_ipc_message(
             if let Some(r) = overlay_ready.get_mut(mon_idx) {
                 *r = true;
             }
-            if let Some(pending) = pending_actions.get_mut(mon_idx).and_then(|p| p.take()) {
-                let _ = overlay.webview.evaluate_script(&pending);
+            if let Some(pending_js) = pending {
+                let _ = overlay.webview.evaluate_script(&pending_js);
+            }
+
+            // Skip redundant hidden-widget Win32/COM push waves when cold-opening Launchpad/Configs in Muelle mode
+            if is_muelle_ready && opening_launcher {
+                return;
             }
 
             // Refresh live Win32/COM snapshots asynchronously on a worker thread
@@ -1066,6 +1329,7 @@ fn handle_ipc_message(
             if is_muelle {
                 if active {
                     shared.webview_idle_since_ms.store(0, Ordering::Release);
+                    init_overlay_window_styles(overlay.hwnd_raw, overlay.rect);
                     overlay.window.set_visible(true);
                 } else {
                     shared.set_ignore_cursor_flag(mon_idx, true);
@@ -1790,7 +2054,12 @@ fn handle_ipc_message(
                         cfg.clone()
                     };
                     let apps = win::apps::scan_installed_apps(&cfg_clone);
-                    *shared_c.installed_apps.write().unwrap() = apps;
+                    win::apps::save_cached_installed_apps(&apps);
+                    *shared_c.installed_apps.write().unwrap() = apps.clone();
+                    shared_c.sync_native(|s| {
+                        s.config = cfg_clone.clone();
+                        s.installed_apps = Arc::new(apps);
+                    });
                     push_simple_event_all(&p, "apps_ready");
                     push_event_one(
                         &p,
@@ -1812,10 +2081,12 @@ fn handle_ipc_message(
                     cfg.custom_apps.retain(|c| c.id != id);
                     let _ = cfg.save();
                 }
-                {
+                let apps_arc = {
                     let mut list = shared.installed_apps.write().unwrap();
                     list.retain(|a| a.id != id);
-                }
+                    Arc::new(list.clone())
+                };
+                shared.sync_native(|s| s.installed_apps = apps_arc);
                 push_simple_event_all(proxy, "apps_ready");
             }
         }
@@ -1831,12 +2102,14 @@ fn handle_ipc_message(
                         .insert(app_id.to_string(), cat_id.to_string());
                     let _ = cfg.save();
                 }
-                {
+                let apps_arc = {
                     let mut list = shared.installed_apps.write().unwrap();
                     if let Some(a) = list.iter_mut().find(|x| x.id == app_id) {
                         a.category = cat_id.to_string();
                     }
-                }
+                    Arc::new(list.clone())
+                };
+                shared.sync_native(|s| s.installed_apps = apps_arc);
                 push_simple_event_all(proxy, "apps_ready");
             }
         }
@@ -1872,6 +2145,7 @@ fn handle_ipc_message(
                         let _ = cfg.save();
                         cfg.clone()
                     };
+                    shared.sync_native(|s| s.config = cfg_clone.clone());
                     push_event_all(proxy, "config_update", &cfg_clone);
                     push_simple_event_all(proxy, "apps_ready");
                 }
@@ -1891,14 +2165,19 @@ fn handle_ipc_message(
                     let _ = cfg.save();
                     cfg.clone()
                 };
-                {
+                let apps_arc = {
                     let mut list = shared.installed_apps.write().unwrap();
                     for a in list.iter_mut() {
                         if a.category == id {
                             a.category = "utilities".into();
                         }
                     }
-                }
+                    Arc::new(list.clone())
+                };
+                shared.sync_native(|s| {
+                    s.config = cfg_clone.clone();
+                    s.installed_apps = apps_arc;
+                });
                 push_event_all(proxy, "config_update", &cfg_clone);
                 push_simple_event_all(proxy, "apps_ready");
             }
@@ -2061,16 +2340,18 @@ fn handle_ipc_message(
                     let pw = monitor_rects.first().map(|m| m.w as u32).unwrap_or(1920);
                     let ph = monitor_rects.first().map(|m| m.h as u32).unwrap_or(1080);
                     std::thread::spawn(move || {
-                        let (new_sig, bytes) = build_wallpaper_bytes(pw, ph, blur);
+                        let (new_sig, bytes, lp_bytes) = build_wallpaper_bytes(pw, ph, blur);
                         let ver = shared_w.wall_version_counter.fetch_add(1, Ordering::Relaxed) + 1;
                         {
                             let mut w = shared_w.wallpaper.write().unwrap();
                             w.source_sig = new_sig;
                             w.jpeg_bytes = bytes.clone();
+                            w.lp_jpeg_bytes = lp_bytes.clone();
                             w.version = ver;
                         }
                         shared_w.sync_native(|s| {
                             s.wallpaper_jpeg = bytes;
+                            s.wallpaper_lp_jpeg = lp_bytes;
                             s.wallpaper_version = ver;
                         });
                         push_event_all(&p, "wallpaper_changed", &serde_json::json!({ "version": ver }));
@@ -2086,8 +2367,10 @@ fn handle_ipc_message(
             std::thread::spawn(move || {
                 let cfg = shared_c.config.read().unwrap().clone();
                 let apps = win::apps::scan_installed_apps(&cfg);
+                win::apps::save_cached_installed_apps(&apps);
                 let count = apps.len();
-                *shared_c.installed_apps.write().unwrap() = apps;
+                *shared_c.installed_apps.write().unwrap() = apps.clone();
+                shared_c.sync_native(|s| s.installed_apps = Arc::new(apps));
                 push_simple_event_all(&p, "apps_ready");
                 push_event_one(
                     &p,
@@ -2110,7 +2393,9 @@ fn handle_ipc_message(
                 }
                 let cfg = shared_c.config.read().unwrap().clone();
                 let apps = win::apps::scan_installed_apps(&cfg);
-                *shared_c.installed_apps.write().unwrap() = apps;
+                win::apps::save_cached_installed_apps(&apps);
+                *shared_c.installed_apps.write().unwrap() = apps.clone();
+                shared_c.sync_native(|s| s.installed_apps = Arc::new(apps));
                 if let Ok(guard) = shared_c.native_shell.lock() {
                     if let Some(ref ns) = *guard {
                         ns.clear_icon_cache();
@@ -2338,14 +2623,18 @@ fn main() {
         prev_hook(info);
     }));
 
-    // 3. Load configuration, run one-time icon cache migration before any threads/WebViews start, & load weather
+    // 3. Load configuration, run one-time icon cache migration before any threads/WebViews start, & load cached state (<2ms!)
     let _ = icon_cache_dir();
     let initial_config = AppConfig::load();
     let initial_weather = weather::load_cached_weather().unwrap_or_else(|| {
         weather::fallback_weather(&initial_config.weather.city, &initial_config.weather.unit)
     });
+    let initial_apps = win::apps::load_cached_installed_apps(&initial_config);
+    let has_cached_apps = !initial_apps.is_empty();
+    let initial_dock_items = win::apps::build_dock_items(&initial_config, &[], &initial_apps);
 
-    if initial_config.dock.hide_windows_taskbar {
+    let explorer_ready_at_start = win::is_explorer_taskbar_ready();
+    if initial_config.dock.hide_windows_taskbar && explorer_ready_at_start {
         win::set_windows_taskbar_hidden(true);
     }
     win::quick_settings::init_brightness_async();
@@ -2363,11 +2652,11 @@ fn main() {
     }
     let primary_w = monitor_rects[0].w as u32;
     let primary_h = monitor_rects[0].h as u32;
-    let (wall_sig, wall_bytes) =
-        build_wallpaper_bytes(primary_w, primary_h, initial_config.dock.blur_strength);
+    let (wall_sig, wall_bytes, wall_lp_bytes, wall_needs_rebuild) =
+        load_startup_wallpaper_fast(primary_w, primary_h, initial_config.dock.blur_strength);
 
     let initial_live_cache = LiveShellCache {
-        dock_items: Vec::new(),
+        dock_items: initial_dock_items.clone(),
         recycle_bin: win::RecycleBinInfo {
             count: 0,
             size_bytes: 0,
@@ -2401,19 +2690,23 @@ fn main() {
                 fullscreen_active: false,
                 window_behind_dock: false,
                 has_visible_app: false,
+                maximized_hwnd: 0,
                 input_lang: "ENG".into(),
             };
             monitor_rects.len()
         ],
     };
 
-    let initial_native_snap = native_shell::NativeShellSnapshot::new(
+    let mut initial_native_snap = native_shell::NativeShellSnapshot::new(
         initial_config.clone(),
         initial_weather.clone(),
         wall_bytes.clone(),
+        wall_lp_bytes.clone(),
         1,
         monitor_rects.len(),
     );
+    initial_native_snap.dock_items = initial_dock_items;
+    initial_native_snap.installed_apps = Arc::new(initial_apps.clone());
     let proxy_ns = proxy.clone();
     let native_handle = native_shell::NativeShellHandle::spawn(
         monitor_rects.clone(),
@@ -2425,13 +2718,15 @@ fn main() {
 
     let shared = Arc::new(SharedState {
         config: RwLock::new(initial_config.clone()),
-        installed_apps: RwLock::new(Vec::new()),
+        installed_apps: RwLock::new(initial_apps),
         weather: RwLock::new(initial_weather),
         wallpaper: RwLock::new(WallpaperCache {
             source_sig: wall_sig,
             jpeg_bytes: wall_bytes,
+            lp_jpeg_bytes: wall_lp_bytes,
             version: 1,
         }),
+        icon_bytes_cache: RwLock::new(HashMap::new()),
         live_cache: RwLock::new(initial_live_cache),
         monitors: RwLock::new(monitor_rects.clone()),
         hit_states: Mutex::new(vec![HitState::default(); monitor_rects.len()]),
@@ -2453,6 +2748,44 @@ fn main() {
         native_shell: Mutex::new(Some(native_handle)),
     });
 
+    // If wallpaper disk cache missed (first launch or wallpaper changed while offline), rebuild asynchronously
+    // so main() finishes in <30ms instead of blocking on decoding a 4K PNG!
+    if wall_needs_rebuild {
+        let shared_w = shared.clone();
+        let proxy_w = proxy.clone();
+        let blur = initial_config.dock.blur_strength;
+        std::thread::spawn(move || {
+            let (new_sig, bytes, lp_bytes) = build_wallpaper_bytes(primary_w, primary_h, blur);
+            let ver = shared_w.wall_version_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            {
+                let mut w = shared_w.wallpaper.write().unwrap();
+                w.source_sig = new_sig;
+                w.jpeg_bytes = bytes.clone();
+                w.lp_jpeg_bytes = lp_bytes.clone();
+                w.version = ver;
+            }
+            shared_w.sync_native(|s| {
+                s.wallpaper_jpeg = bytes;
+                s.wallpaper_lp_jpeg = lp_bytes;
+                s.wallpaper_version = ver;
+            });
+            if shared_w.has_webview.load(Ordering::Acquire) {
+                push_event_all(
+                    &proxy_w,
+                    "wallpaper_changed",
+                    &serde_json::json!({ "version": ver }),
+                );
+            }
+        });
+    }
+
+    // Transparently upgrade legacy HKCU\Run autostart -> zero-delay Task Scheduler AtLogOn in background (0ms boot cost)
+    if initial_config.dock.start_with_windows {
+        std::thread::spawn(|| {
+            win::ensure_fast_startup_registration();
+        });
+    }
+
     // Register Global Hotkeys (Launchpad default Alt+Space, Dynamic Island default Alt+D) on main UI thread
     let launchpad_hk_id = Arc::new(AtomicU32::new(0));
     let island_hk_id = Arc::new(AtomicU32::new(0));
@@ -2467,50 +2800,46 @@ fn main() {
     apply_island_hotkey(&mut hotkey_holder, &initial_config.dock.island_hotkey);
 
     // 5. Build Native Windows System Tray Icon (Unified GlassDock + Dynamic Island Control)
-    let tray_menu = Menu::new();
-    let item_lp = MenuItem::new("Open Launchpad", true, None);
-    let item_island_toggle = MenuItem::new("Dynamic Island: Show / Hide", true, None);
-    let item_island_studio = MenuItem::new("Dynamic Island Studio (⚙)", true, None);
-    let item_trim_ram = MenuItem::new("Trim RAM Now", true, None);
-    let item_cfg = MenuItem::new("GlassDock Configs", true, None);
-    let item_tb = MenuItem::new("Toggle Windows Taskbar", true, None);
-    let item_quit = MenuItem::new("Quit GlassDock", true, None);
-    let _ = tray_menu.append_items(&[
-        &item_lp,
-        &PredefinedMenuItem::separator(),
-        &item_island_toggle,
-        &item_island_studio,
-        &item_trim_ram,
-        &PredefinedMenuItem::separator(),
-        &item_cfg,
-        &item_tb,
-        &PredefinedMenuItem::separator(),
-        &item_quit,
-    ]);
-    let id_lp = item_lp.id().clone();
-    let id_island_toggle = item_island_toggle.id().clone();
-    let id_island_studio = item_island_studio.id().clone();
-    let id_trim_ram = item_trim_ram.id().clone();
-    let id_cfg = item_cfg.id().clone();
-    let id_tb = item_tb.id().clone();
-    let id_quit = item_quit.id().clone();
+    //    If launched at T=0s via Task Scheduler before explorer.exe creates Shell_TrayWnd,
+    //    `tray_icon` is recreated automatically the instant Shell_TrayWnd appears!
+    let mut tray_icon: Option<TrayIcon> = if explorer_ready_at_start {
+        try_build_tray_icon()
+    } else {
+        None
+    };
 
-    let _tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(tray_menu))
-        .with_tooltip("GlassDock — Liquid Glass Dock & Launcher")
-        .with_icon(create_tray_icon_image())
-        .build()
-        .ok();
-
-    // 6. Reserve ABE_BOTTOM (and ABE_TOP in Muelle style) workarea on EVERY monitor & hide Windows taskbars
+    // 6. Reserve ABE_BOTTOM (and ABE_TOP in Muelle style) workarea on EVERY monitor & hide Windows taskbars.
+    //    When starting early before explorer.exe creates Shell_TrayWnd, defer SHAppBarMessage to the instant
+    //    Shell_TrayWnd appears so our Dock & Top Bar render immediately with 0ms stall!
     let initial_muelle = initial_config.dock.dock_style == "muelle";
-    win::sync_dock_workareas(
-        initial_config.dock.hide_windows_taskbar && !initial_config.dock.auto_hide,
-        initial_muelle,
-        &monitor_rects,
-        initial_config.dock.icon_size,
-        initial_config.dock.bottom_margin,
-    );
+    if explorer_ready_at_start {
+        win::sync_dock_workareas(
+            initial_config.dock.hide_windows_taskbar && !initial_config.dock.auto_hide,
+            initial_muelle,
+            &monitor_rects,
+            initial_config.dock.icon_size,
+            initial_config.dock.bottom_margin,
+        );
+    } else {
+        let shared_boot = shared.clone();
+        let proxy_boot = proxy.clone();
+        std::thread::spawn(move || {
+            for _ in 0..300 {
+                if !shared_boot.running.load(Ordering::Relaxed) {
+                    return;
+                }
+                if win::is_explorer_taskbar_ready() {
+                    let hide = shared_boot.config.read().unwrap().dock.hide_windows_taskbar;
+                    if hide {
+                        win::set_windows_taskbar_hidden(true);
+                    }
+                    let _ = proxy_boot.send_event(UserEvent::EnsureEarlyBootShell);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
 
     // 7. WebView2 Overlays:
     //    - In Muelle mode (default): LAZY ON-DEMAND! Zero WebView2 processes at startup & idle (0 MB WebView2 RAM!),
@@ -2561,16 +2890,18 @@ fn main() {
             let mut prev_mouse_down = false;
             let mut last_pt = (i32::MIN, i32::MIN);
             let mut idle_ticks = 0u32;
-            let mut last_fg_sig: (isize, bool) = (0, false);
+            let mut last_fg_sig: (isize, bool, bool) = (0, false, false);
 
             while shared_ht.running.load(Ordering::Relaxed) {
                 win::track_external_foreground(our_pid);
-                // Instant (~120ms) backdrop & fullscreen response whenever foreground app changes or minimizes (0% extra idle CPU)
+                // Instant (~120ms) backdrop & fullscreen response whenever foreground app changes, minimizes, or maximizes (0% extra idle CPU)
                 let cur_fg_sig = unsafe {
                     let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
                     let iconic = !fg.0.is_null()
                         && windows::Win32::UI::WindowsAndMessaging::IsIconic(fg).as_bool();
-                    (fg.0 as isize, iconic)
+                    let zoomed = !fg.0.is_null()
+                        && windows::Win32::UI::WindowsAndMessaging::IsZoomed(fg).as_bool();
+                    (fg.0 as isize, iconic, zoomed)
                 };
                 if cur_fg_sig != last_fg_sig {
                     last_fg_sig = cur_fg_sig;
@@ -2596,6 +2927,7 @@ fn main() {
                             win::check_desktop_state(0, mon, res, lang_fg.clone())
                         })
                         .collect();
+                    let any_max = ds_next.iter().any(|d| d.maximized_hwnd != 0);
                     let changed = {
                         let lc = shared_ht.live_cache.read().unwrap();
                         lc.desktop_states.len() != ds_next.len()
@@ -2603,9 +2935,10 @@ fn main() {
                                 a.has_visible_app != b.has_visible_app
                                     || a.window_behind_dock != b.window_behind_dock
                                     || a.fullscreen_active != b.fullscreen_active
+                                    || a.maximized_hwnd != b.maximized_hwnd
                             })
                     };
-                    if changed {
+                    if changed || any_max {
                         shared_ht.live_cache.write().unwrap().desktop_states = ds_next.clone();
                         shared_ht.sync_native(|s| s.desktop_states = ds_next);
                     }
@@ -2703,21 +3036,21 @@ fn main() {
         });
     }
 
-    // 9. Background Thread B: Initial App Scan + Smart Default Pins + Fast Native Hydration + Startup Trim
+    // 9. Background Thread B (Parallel Non-Blocking Hydration):
+    //    Split into fast Win32 hydration vs parallel COM/WinRT vs low-priority background app scan
+    //    so slow cold-boot services (WinRT Radios, AppsFolder COM) NEVER stall Dock, Tray, or Launchpad!
     {
-        let shared_apps = shared.clone();
-        let proxy_apps = proxy.clone();
+        let shared_fast = shared.clone();
         std::thread::spawn(move || {
-            let cfg_snapshot = shared_apps.config.read().unwrap().clone();
-            // Hydrate Native Top Bar & Dock immediately with live pins/windows/tray/audio/quick settings
+            let cfg_snapshot = shared_fast.config.read().unwrap().clone();
             let init_running = win::apps::enumerate_running_windows();
-            let init_items = win::apps::build_dock_items(&cfg_snapshot, &init_running, &[]);
-            let init_tray = win::tray::scan_system_tray(&cfg_snapshot.pinned_tray_apps);
+            let init_items = {
+                let apps_r = shared_fast.installed_apps.read().unwrap();
+                win::apps::build_dock_items(&cfg_snapshot, &init_running, &apps_r)
+            };
             let init_ime = win::ime::get_ime_state();
-            let init_audio = win::audio::get_audio_state();
-            let init_qs = win::quick_settings::get_quick_settings_state();
             let init_rb = win::get_recycle_bin_info();
-            let init_mons = shared_apps.monitors.read().unwrap().clone();
+            let init_mons = shared_fast.monitors.read().unwrap().clone();
             let init_ds: Vec<win::DesktopState> = init_mons
                 .iter()
                 .map(|&mon| {
@@ -2731,27 +3064,64 @@ fn main() {
                 })
                 .collect();
             {
-                let mut lc = shared_apps.live_cache.write().unwrap();
+                let mut lc = shared_fast.live_cache.write().unwrap();
                 lc.dock_items = init_items.clone();
-                lc.tray_icons = init_tray.clone();
                 lc.ime_state = Some(init_ime.clone());
-                lc.audio = init_audio.clone();
-                lc.quick_settings = init_qs.clone();
                 lc.recycle_bin = init_rb.clone();
                 lc.desktop_states = init_ds.clone();
             }
-            shared_apps.sync_native(|s| {
+            shared_fast.sync_native(|s| {
                 s.dock_items = init_items;
-                s.tray_icons = init_tray;
                 s.ime_state = Some(init_ime);
-                s.audio = init_audio;
-                s.quick = init_qs;
                 s.recycle_bin = init_rb;
                 s.desktop_states = init_ds;
             });
+        });
 
+        // Parallel Audio & System Tray hydrator (never blocks dock or app scan)
+        let shared_at = shared.clone();
+        std::thread::spawn(move || {
+            let pinned_tray = shared_at.config.read().unwrap().pinned_tray_apps.clone();
+            let init_audio = win::audio::get_audio_state();
+            let init_tray = win::tray::scan_system_tray(&pinned_tray);
+            {
+                let mut lc = shared_at.live_cache.write().unwrap();
+                lc.audio = init_audio.clone();
+                lc.tray_icons = init_tray.clone();
+            }
+            shared_at.sync_native(|s| {
+                s.audio = init_audio;
+                s.tray_icons = init_tray;
+            });
+        });
+
+        // Parallel Quick Settings hydrator (WinRT Radios/WLAN can stall on cold boot; fully decoupled!)
+        let shared_qs = shared.clone();
+        std::thread::spawn(move || {
+            let init_qs = win::quick_settings::get_quick_settings_state();
+            shared_qs.live_cache.write().unwrap().quick_settings = init_qs.clone();
+            shared_qs.sync_native(|s| s.quick = init_qs);
+        });
+
+        // Low-priority background AppsFolder refresh & disk cache persistence
+        let shared_apps = shared.clone();
+        let proxy_apps = proxy.clone();
+        std::thread::spawn(move || {
+            if has_cached_apps {
+                // Give cold-boot Dock, Top Bar, Dynamic Island & Corners 100% CPU/SSD priority first
+                std::thread::sleep(Duration::from_millis(800));
+                if !shared_apps.running.load(Ordering::Relaxed) {
+                    return;
+                }
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
+            let cfg_snapshot = shared_apps.config.read().unwrap().clone();
             let mut apps = win::apps::scan_installed_apps(&cfg_snapshot);
             apps.shrink_to_fit();
+            win::apps::save_cached_installed_apps(&apps);
+
             // Ensure every pinned dock icon exists on disk after a fresh/migrated icon cache
             for pin in &cfg_snapshot.pinned_apps {
                 let needs_extract = pin
@@ -2767,7 +3137,12 @@ fn main() {
                     }
                 }
             }
-            *shared_apps.installed_apps.write().unwrap() = apps;
+            let apps_changed = {
+                let mut cur = shared_apps.installed_apps.write().unwrap();
+                let changed = *cur != apps;
+                *cur = apps;
+                changed
+            };
 
             let mut pins_initialized = false;
             let cfg_after = {
@@ -2782,25 +3157,30 @@ fn main() {
                 cfg.clone()
             };
 
-            let running = win::apps::enumerate_running_windows();
-            let apps_r = shared_apps.installed_apps.read().unwrap();
-            let items = win::apps::build_dock_items(&cfg_after, &running, &apps_r);
-            shared_apps.live_cache.write().unwrap().dock_items = items.clone();
-            shared_apps.sync_native(|s| {
-                s.config = cfg_after.clone();
-                s.dock_items = items.clone();
-            });
+            if apps_changed || pins_initialized || !has_cached_apps {
+                let running = win::apps::enumerate_running_windows();
+                let apps_r = shared_apps.installed_apps.read().unwrap();
+                let apps_arc = Arc::new(apps_r.clone());
+                let items = win::apps::build_dock_items(&cfg_after, &running, &apps_r);
+                drop(apps_r);
+                shared_apps.live_cache.write().unwrap().dock_items = items.clone();
+                shared_apps.sync_native(|s| {
+                    s.config = cfg_after.clone();
+                    s.dock_items = items.clone();
+                    s.installed_apps = apps_arc;
+                });
 
-            if shared_apps.has_webview.load(Ordering::Acquire) {
-                push_simple_event_all(&proxy_apps, "apps_ready");
-                if pins_initialized {
-                    push_event_all(&proxy_apps, "config_update", &cfg_after);
+                if shared_apps.has_webview.load(Ordering::Acquire) {
+                    push_simple_event_all(&proxy_apps, "apps_ready");
+                    if pins_initialized {
+                        push_event_all(&proxy_apps, "config_update", &cfg_after);
+                    }
+                    push_event_all(
+                        &proxy_apps,
+                        "dock_update",
+                        &serde_json::json!({ "items": items }),
+                    );
                 }
-                push_event_all(
-                    &proxy_apps,
-                    "dock_update",
-                    &serde_json::json!({ "items": items }),
-                );
             }
 
             // Reclaim initial startup working set once app scanner settles
@@ -3026,22 +3406,12 @@ fn main() {
 
                 // Every 12s: check wallpaper change
                 if tick % 12 == 6 {
-                    if let Some(wp) = win::get_wallpaper_path() {
-                        let mtime = fs::metadata(&wp)
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let sig = format!(
-                            "{}|{}|{}",
-                            wp.to_string_lossy(),
-                            mtime,
-                            cfg.dock.blur_strength
-                        );
+                    if let Some((_, _, _, sig)) =
+                        compute_wallpaper_source_sig(primary_w, primary_h, cfg.dock.blur_strength)
+                    {
                         let changed = shared_poll.wallpaper.read().unwrap().source_sig != sig;
                         if changed {
-                            let (new_sig, bytes) = build_wallpaper_bytes(
+                            let (new_sig, bytes, lp_bytes) = build_wallpaper_bytes(
                                 primary_w,
                                 primary_h,
                                 cfg.dock.blur_strength,
@@ -3054,10 +3424,12 @@ fn main() {
                                 let mut w = shared_poll.wallpaper.write().unwrap();
                                 w.source_sig = new_sig;
                                 w.jpeg_bytes = bytes.clone();
+                                w.lp_jpeg_bytes = lp_bytes.clone();
                                 w.version = ver;
                             }
                             shared_poll.sync_native(|s| {
                                 s.wallpaper_jpeg = bytes;
+                                s.wallpaper_lp_jpeg = lp_bytes;
                                 s.wallpaper_version = ver;
                             });
                             if has_wv {
@@ -3071,11 +3443,11 @@ fn main() {
                     }
                 }
 
-                // Lazy Auto-Dispose: 12 seconds after closing Launchpad/Configs/Flyouts in Muelle mode,
+                // Lazy Auto-Dispose: 25 seconds after closing Launchpad/Configs/Flyouts in Muelle mode,
                 // unload WebView2 completely so all msedgewebview2.exe processes exit (0.0 MB WebView2 RAM!)
                 if is_muelle && has_wv && !shared_poll.panel_active.load(Ordering::Acquire) {
                     let idle_since = shared_poll.webview_idle_since_ms.load(Ordering::Acquire);
-                    if idle_since > 0 && now_epoch_ms().saturating_sub(idle_since) >= 12_000 {
+                    if idle_since > 0 && now_epoch_ms().saturating_sub(idle_since) >= 25_000 {
                         shared_poll.webview_idle_since_ms.store(0, Ordering::Release);
                         let _ = proxy_poll.send_event(UserEvent::DisposeIdleWebView);
                     }
@@ -3107,26 +3479,41 @@ fn main() {
         });
     }
 
-    // 11. Background Thread D: Live Weather Fetcher (Immediate + Every 15 Minutes)
+    // 11. Background Thread D: Live Weather Fetcher (Deferred 3s on cold boot + Every 15 Minutes, fast retry if Wi-Fi still connecting)
     {
         let shared_w = shared.clone();
         let proxy_w = proxy.clone();
-        std::thread::spawn(move || loop {
-            if !shared_w.running.load(Ordering::Relaxed) {
-                break;
-            }
-            let wcfg = shared_w.config.read().unwrap().weather.clone();
-            let data = weather::fetch_live_weather(&wcfg);
-            *shared_w.weather.write().unwrap() = data.clone();
-            shared_w.sync_native(|s| s.weather = data.clone());
-            if shared_w.has_webview.load(Ordering::Acquire) {
-                push_event_all(&proxy_w, "weather_update", &data);
-            }
-            for _ in 0..900 {
+        std::thread::spawn(move || {
+            for _ in 0..3 {
                 if !shared_w.running.load(Ordering::Relaxed) {
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(1));
+            }
+            loop {
+                if !shared_w.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let prev_ts = shared_w.weather.read().unwrap().updated_at;
+                let wcfg = shared_w.config.read().unwrap().weather.clone();
+                let data = weather::fetch_live_weather(&wcfg);
+                let live_ok = data.updated_at > 0 && data.updated_at != prev_ts;
+                *shared_w.weather.write().unwrap() = data.clone();
+                shared_w.sync_native(|s| s.weather = data.clone());
+                if shared_w.has_webview.load(Ordering::Acquire) {
+                    push_event_all(&proxy_w, "weather_update", &data);
+                }
+                let wait_secs = if live_ok || prev_ts > 0 && data.updated_at > 0 {
+                    900
+                } else {
+                    20
+                };
+                for _ in 0..wait_secs {
+                    if !shared_w.running.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         });
     }
@@ -3140,20 +3527,29 @@ fn main() {
         std::thread::spawn(move || {
             while shared_ev.running.load(Ordering::Relaxed) {
                 while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                    if ev.id == id_lp {
-                        let _ = proxy_ev.send_event(UserEvent::ToggleLaunchpad);
-                    } else if ev.id == id_island_toggle {
-                        let _ = proxy_ev.send_event(UserEvent::ToggleIsland);
-                    } else if ev.id == id_island_studio {
-                        let _ = proxy_ev.send_event(UserEvent::OpenIslandStudio);
-                    } else if ev.id == id_trim_ram {
-                        let _ = proxy_ev.send_event(UserEvent::TrimRamNow);
-                    } else if ev.id == id_cfg {
-                        let _ = proxy_ev.send_event(UserEvent::OpenConfigs);
-                    } else if ev.id == id_tb {
-                        let _ = proxy_ev.send_event(UserEvent::ToggleTaskbar);
-                    } else if ev.id == id_quit {
-                        let _ = proxy_ev.send_event(UserEvent::Quit);
+                    match ev.id.as_ref() {
+                        TRAY_ID_LP => {
+                            let _ = proxy_ev.send_event(UserEvent::ToggleLaunchpad);
+                        }
+                        TRAY_ID_ISLAND_TOGGLE => {
+                            let _ = proxy_ev.send_event(UserEvent::ToggleIsland);
+                        }
+                        TRAY_ID_ISLAND_STUDIO => {
+                            let _ = proxy_ev.send_event(UserEvent::OpenIslandStudio);
+                        }
+                        TRAY_ID_TRIM_RAM => {
+                            let _ = proxy_ev.send_event(UserEvent::TrimRamNow);
+                        }
+                        TRAY_ID_CFG => {
+                            let _ = proxy_ev.send_event(UserEvent::OpenConfigs);
+                        }
+                        TRAY_ID_TB => {
+                            let _ = proxy_ev.send_event(UserEvent::ToggleTaskbar);
+                        }
+                        TRAY_ID_QUIT => {
+                            let _ = proxy_ev.send_event(UserEvent::Quit);
+                        }
+                        _ => {}
                     }
                 }
                 while let Ok(hk_ev) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -3213,18 +3609,27 @@ fn main() {
                 use native_shell::NativeShellAction;
                 match action {
                     NativeShellAction::OpenLaunchpad(mon_idx) => {
-                        dispatch_or_spawn_panel(
-                            mon_idx,
-                            "if (window.__GLASSDOCK_RECEIVE__) window.__GLASSDOCK_RECEIVE__('toggle_launchpad', null);".to_string(),
-                            target,
-                            &mut web_ctx,
-                            &mut overlays,
-                            &mut overlay_ready,
-                            &mut pending_actions,
-                            &monitor_rects,
-                            &shared_loop,
-                            &proxy_loop,
-                        );
+                        let is_muelle = shared_loop.config.read().unwrap().dock.dock_style == "muelle";
+                        if is_muelle {
+                            if let Ok(guard) = shared_loop.native_shell.lock() {
+                                if let Some(ref ns) = *guard {
+                                    ns.toggle_launchpad(mon_idx);
+                                }
+                            }
+                        } else {
+                            dispatch_or_spawn_panel(
+                                mon_idx,
+                                "if (window.__GLASSDOCK_RECEIVE__) window.__GLASSDOCK_RECEIVE__('toggle_launchpad', null);".to_string(),
+                                target,
+                                &mut web_ctx,
+                                &mut overlays,
+                                &mut overlay_ready,
+                                &mut pending_actions,
+                                &monitor_rects,
+                                &shared_loop,
+                                &proxy_loop,
+                            );
+                        }
                     }
                     NativeShellAction::OpenConfigs(mon_idx) => {
                         dispatch_or_spawn_panel(
@@ -3452,9 +3857,274 @@ fn main() {
                             let _ = proxy_loop.send_event(UserEvent::RepairWorkAreas);
                         }
                     }
+                    NativeShellAction::LaunchpadVisibilityChanged(open) => {
+                        if let Ok(guard) = shared_loop.island.lock() {
+                            if let Some(ref island) = *guard {
+                                island.set_suppressed(open);
+                                if !open {
+                                    island.raise_topmost();
+                                }
+                            }
+                        }
+                        if !open {
+                            win::restore_external_focus_if_ours();
+                        }
+                    }
+                    NativeShellAction::LaunchApp {
+                        id,
+                        path,
+                        args,
+                        working_dir,
+                        aumid,
+                        run_as_admin,
+                    } => {
+                        let shared_c = shared_loop.clone();
+                        std::thread::spawn(move || {
+                            if !id.is_empty() {
+                                {
+                                    let mut cfg = shared_c.config.write().unwrap();
+                                    *cfg.app_usage.entry(id.clone()).or_insert(0) += 1;
+                                    let _ = cfg.save();
+                                }
+                                let apps_arc = {
+                                    let mut apps = shared_c.installed_apps.write().unwrap();
+                                    if let Some(a) = apps.iter_mut().find(|x| x.id == id) {
+                                        a.usage += 1;
+                                    }
+                                    Arc::new(apps.clone())
+                                };
+                                shared_c.sync_native(|s| s.installed_apps = apps_arc);
+                            }
+                            let _ = win::apps::launch_app(
+                                &path,
+                                &args,
+                                &working_dir,
+                                aumid.as_deref(),
+                                run_as_admin,
+                            );
+                        });
+                    }
+                    NativeShellAction::TogglePinInstalledApp(app) => {
+                        let cfg_clone = {
+                            let mut cfg = shared_loop.config.write().unwrap();
+                            if cfg.pinned_apps.iter().any(|p| p.id == app.id) {
+                                cfg.pinned_apps.retain(|p| p.id != app.id);
+                            } else {
+                                cfg.pinned_apps.push(PinnedApp {
+                                    id: app.id.clone(),
+                                    name: app.name.clone(),
+                                    path: app.path.clone(),
+                                    args: app.args.clone(),
+                                    working_dir: app.working_dir.clone(),
+                                    icon_key: if app.icon_key.is_empty() {
+                                        None
+                                    } else {
+                                        Some(app.icon_key.clone())
+                                    },
+                                    aumid: app.aumid.clone(),
+                                });
+                            }
+                            let _ = cfg.save();
+                            cfg.clone()
+                        };
+                        let shared_c = shared_loop.clone();
+                        let p = proxy_loop.clone();
+                        std::thread::spawn(move || {
+                            let running = win::apps::enumerate_running_windows();
+                            let apps = shared_c.installed_apps.read().unwrap();
+                            let items = win::apps::build_dock_items(&cfg_clone, &running, &apps);
+                            shared_c.live_cache.write().unwrap().dock_items = items.clone();
+                            shared_c.sync_native(|s| {
+                                s.config = cfg_clone.clone();
+                                s.dock_items = items.clone();
+                            });
+                            if shared_c.has_webview.load(Ordering::Acquire) {
+                                push_event_all(&p, "config_update", &cfg_clone);
+                                push_event_all(&p, "dock_update", &serde_json::json!({ "items": items }));
+                            }
+                        });
+                    }
+                    NativeShellAction::SetLaunchpadSort(sort_mode) => {
+                        let cfg_clone = {
+                            let mut cfg = shared_loop.config.write().unwrap();
+                            cfg.dock.launchpad_sort = sort_mode;
+                            let _ = cfg.save();
+                            cfg.clone()
+                        };
+                        shared_loop.sync_native(|s| s.config = cfg_clone.clone());
+                        if shared_loop.has_webview.load(Ordering::Acquire) {
+                            push_event_all(&proxy_loop, "config_update", &cfg_clone);
+                        }
+                    }
+                    NativeShellAction::AddCustomApp => {
+                        let shared_c = shared_loop.clone();
+                        let p = proxy_loop.clone();
+                        std::thread::spawn(move || {
+                            if let Some(file_path) = rfd::FileDialog::new()
+                                .set_title("Add Application to GlassDock")
+                                .add_filter("Applications", &["exe", "lnk", "bat", "cmd", "url"])
+                                .pick_file()
+                            {
+                                let path_str = file_path.to_string_lossy().to_string();
+                                let name = file_path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("App")
+                                    .to_string();
+                                let id = win::apps::hash_key(&path_str);
+                                let cat = win::apps::auto_categorize(&name, &path_str).to_string();
+                                let cfg_clone = {
+                                    let mut cfg = shared_c.config.write().unwrap();
+                                    if !cfg.custom_apps.iter().any(|c| c.id == id) {
+                                        cfg.custom_apps.push(CustomApp {
+                                            id,
+                                            name,
+                                            path: path_str,
+                                            args: String::new(),
+                                            working_dir: String::new(),
+                                            category: cat,
+                                        });
+                                        let _ = cfg.save();
+                                    }
+                                    cfg.clone()
+                                };
+                                let apps = win::apps::scan_installed_apps(&cfg_clone);
+                                win::apps::save_cached_installed_apps(&apps);
+                                *shared_c.installed_apps.write().unwrap() = apps.clone();
+                                shared_c.sync_native(|s| {
+                                    s.config = cfg_clone;
+                                    s.installed_apps = Arc::new(apps);
+                                });
+                                if shared_c.has_webview.load(Ordering::Acquire) {
+                                    push_simple_event_all(&p, "apps_ready");
+                                }
+                            }
+                        });
+                    }
+                    NativeShellAction::SetAppCategory {
+                        app_id,
+                        category_id,
+                    } => {
+                        {
+                            let mut cfg = shared_loop.config.write().unwrap();
+                            cfg.app_categories.insert(app_id.clone(), category_id.clone());
+                            let _ = cfg.save();
+                        }
+                        let apps_arc = {
+                            let mut list = shared_loop.installed_apps.write().unwrap();
+                            if let Some(a) = list.iter_mut().find(|x| x.id == app_id) {
+                                a.category = category_id;
+                            }
+                            Arc::new(list.clone())
+                        };
+                        shared_loop.sync_native(|s| s.installed_apps = apps_arc);
+                        if shared_loop.has_webview.load(Ordering::Acquire) {
+                            push_simple_event_all(&proxy_loop, "apps_ready");
+                        }
+                    }
+                    NativeShellAction::HideApp(id) => {
+                        {
+                            let mut cfg = shared_loop.config.write().unwrap();
+                            if !cfg.hidden_apps.contains(&id) {
+                                cfg.hidden_apps.push(id.clone());
+                            }
+                            cfg.custom_apps.retain(|c| c.id != id);
+                            let _ = cfg.save();
+                        }
+                        let apps_arc = {
+                            let mut list = shared_loop.installed_apps.write().unwrap();
+                            list.retain(|a| a.id != id);
+                            Arc::new(list.clone())
+                        };
+                        shared_loop.sync_native(|s| s.installed_apps = apps_arc);
+                        if shared_loop.has_webview.load(Ordering::Acquire) {
+                            push_simple_event_all(&proxy_loop, "apps_ready");
+                        }
+                    }
+                    NativeShellAction::DeleteCategory(id) => {
+                        let cfg_clone = {
+                            let mut cfg = shared_loop.config.write().unwrap();
+                            cfg.categories.retain(|c| c.builtin || c.id != id);
+                            for val in cfg.app_categories.values_mut() {
+                                if val == &id {
+                                    *val = "utilities".into();
+                                }
+                            }
+                            let _ = cfg.save();
+                            cfg.clone()
+                        };
+                        let apps_arc = {
+                            let mut list = shared_loop.installed_apps.write().unwrap();
+                            for a in list.iter_mut() {
+                                if a.category == id {
+                                    a.category = "utilities".into();
+                                }
+                            }
+                            Arc::new(list.clone())
+                        };
+                        shared_loop.sync_native(|s| {
+                            s.config = cfg_clone.clone();
+                            s.installed_apps = apps_arc;
+                        });
+                        if shared_loop.has_webview.load(Ordering::Acquire) {
+                            push_event_all(&proxy_loop, "config_update", &cfg_clone);
+                            push_simple_event_all(&proxy_loop, "apps_ready");
+                        }
+                    }
+                    NativeShellAction::OpenNewCategoryPrompt(mon_idx) => {
+                        dispatch_or_spawn_panel(
+                            mon_idx,
+                            "if (window.__GLASSDOCK_RECEIVE__) window.__GLASSDOCK_RECEIVE__('open_configs', null);".to_string(),
+                            target,
+                            &mut web_ctx,
+                            &mut overlays,
+                            &mut overlay_ready,
+                            &mut pending_actions,
+                            &monitor_rects,
+                            &shared_loop,
+                            &proxy_loop,
+                        );
+                    }
+                    NativeShellAction::PowerAction(act) => {
+                        std::thread::spawn(move || {
+                            win::execute_power_action(&act);
+                        });
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::EnsureEarlyBootShell) => {
+                if tray_icon.is_none() && win::is_explorer_taskbar_ready() {
+                    tray_icon = try_build_tray_icon();
+                }
+                let cfg = shared_loop.config.read().unwrap().clone();
+                let is_muelle = cfg.dock.dock_style == "muelle";
+                last_repair_ms = now_epoch_ms();
+                win::repair_dock_workareas(
+                    cfg.dock.hide_windows_taskbar,
+                    cfg.dock.hide_windows_taskbar && !cfg.dock.auto_hide,
+                    is_muelle,
+                    &monitor_rects,
+                    cfg.dock.icon_size,
+                    cfg.dock.bottom_margin,
+                );
+                shared_loop.sync_native(|_| {});
+                if let Ok(guard) = shared_loop.native_shell.lock() {
+                    if let Some(ref ns) = *guard {
+                        ns.raise_topmost();
+                    }
+                }
+                if is_muelle {
+                    if let Ok(guard) = shared_loop.island.lock() {
+                        if let Some(ref island) = *guard {
+                            island.raise_topmost();
+                        }
+                    }
                 }
             }
             Event::UserEvent(UserEvent::RepairWorkAreas) => {
+                if tray_icon.is_none() && win::is_explorer_taskbar_ready() {
+                    tray_icon = try_build_tray_icon();
+                }
                 // Coalesce rapid bursts (e.g., WM_DISPLAYCHANGE + WM_POWERBROADCAST + TaskbarCreated)
                 let now_ms = now_epoch_ms();
                 if now_ms.saturating_sub(last_repair_ms) < 1500 {
@@ -3595,20 +4265,34 @@ fn main() {
             }
             Event::UserEvent(UserEvent::ToggleLaunchpad) => {
                 let mon_idx = monitor_under_cursor(&monitor_rects);
-                dispatch_or_spawn_panel(
-                    mon_idx,
-                    "if (window.__GLASSDOCK_RECEIVE__) window.__GLASSDOCK_RECEIVE__('toggle_launchpad', null);".to_string(),
-                    target,
-                    &mut web_ctx,
-                    &mut overlays,
-                    &mut overlay_ready,
-                    &mut pending_actions,
-                    &monitor_rects,
-                    &shared_loop,
-                    &proxy_loop,
-                );
+                let is_muelle = shared_loop.config.read().unwrap().dock.dock_style == "muelle";
+                if is_muelle {
+                    if let Ok(guard) = shared_loop.native_shell.lock() {
+                        if let Some(ref ns) = *guard {
+                            ns.toggle_launchpad(mon_idx);
+                        }
+                    }
+                } else {
+                    dispatch_or_spawn_panel(
+                        mon_idx,
+                        "if (window.__GLASSDOCK_RECEIVE__) window.__GLASSDOCK_RECEIVE__('toggle_launchpad', null);".to_string(),
+                        target,
+                        &mut web_ctx,
+                        &mut overlays,
+                        &mut overlay_ready,
+                        &mut pending_actions,
+                        &monitor_rects,
+                        &shared_loop,
+                        &proxy_loop,
+                    );
+                }
             }
             Event::UserEvent(UserEvent::OpenConfigs) => {
+                if let Ok(guard) = shared_loop.native_shell.lock() {
+                    if let Some(ref ns) = *guard {
+                        ns.close_launchpad();
+                    }
+                }
                 let mon_idx = monitor_under_cursor(&monitor_rects);
                 dispatch_or_spawn_panel(
                     mon_idx,

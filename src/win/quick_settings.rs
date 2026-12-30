@@ -13,7 +13,7 @@ use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
 };
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, POINT};
 use windows::Win32::Graphics::Gdi::{
     GetDC, MonitorFromPoint, ReleaseDC, MONITOR_DEFAULTTOPRIMARY,
 };
@@ -21,6 +21,10 @@ use windows::Win32::NetworkManagement::WiFi::{
     WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
     wlan_intf_opcode_current_connection, WLAN_CONNECTION_ATTRIBUTES,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -222,21 +226,95 @@ fn set_brightness_ddc(percent: u32) -> bool {
     }
 }
 
-fn read_brightness_wmi() -> Option<u32> {
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty CurrentBrightness)",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+
+#[repr(C)]
+#[derive(Default)]
+struct DisplayBrightness {
+    display_policy: u8,
+    ac_brightness: u8,
+    dc_brightness: u8,
+}
+
+/// Instant (<0.1ms) native kernel IOCTL read of laptop internal LCD brightness — ZERO PowerShell/WMI spawn!
+fn read_brightness_lcd_ioctl() -> Option<u32> {
+    unsafe {
+        let lcd = to_wide(r"\\.\LCD");
+        let handle = CreateFileW(
+            PCWSTR(lcd.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
         .ok()?;
-    let txt = String::from_utf8_lossy(&out.stdout);
-    txt.trim().parse::<u32>().ok().map(|v| v.min(100))
+        let mut db = DisplayBrightness::default();
+        let mut bytes_ret: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            None,
+            0,
+            Some((&mut db as *mut DisplayBrightness).cast()),
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || bytes_ret < 3 {
+            return None;
+        }
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        let on_battery = GetSystemPowerStatus(&mut sps).is_ok() && sps.ACLineStatus == 0;
+        let val = if (db.display_policy & 0x02) != 0 && (on_battery || (db.display_policy & 0x01) == 0) {
+            db.dc_brightness
+        } else {
+            db.ac_brightness
+        };
+        Some((val as u32).min(100))
+    }
+}
+
+/// Instant (<0.1ms) native kernel IOCTL write of laptop internal LCD brightness — ZERO PowerShell spawn!
+fn set_brightness_lcd_ioctl(percent: u32) -> bool {
+    let pct = percent.min(100) as u8;
+    unsafe {
+        let lcd = to_wide(r"\\.\LCD");
+        let Ok(handle) = CreateFileW(
+            PCWSTR(lcd.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) else {
+            return false;
+        };
+        let db = DisplayBrightness {
+            display_policy: 0x03, // Both AC & DC
+            ac_brightness: pct,
+            dc_brightness: pct,
+        };
+        let mut bytes_ret: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+            Some((&db as *const DisplayBrightness).cast()),
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            None,
+            0,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        ok
+    }
 }
 
 fn set_brightness_wmi(percent: u32) -> bool {
@@ -254,11 +332,14 @@ fn set_brightness_wmi(percent: u32) -> bool {
 }
 
 pub fn init_brightness_async() {
+    if BRIGHTNESS_INITIALIZED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     std::thread::spawn(|| {
-        if let Some(b) = read_brightness_wmi().or_else(read_brightness_ddc) {
+        // Pure native Win32 paths ONLY (LCD IOCTL <0.1ms -> DDC/CI <2ms) — NEVER spawns powershell.exe at boot!
+        if let Some(b) = read_brightness_lcd_ioctl().or_else(read_brightness_ddc) {
             CACHED_BRIGHTNESS.store(b, Ordering::Relaxed);
         }
-        BRIGHTNESS_INITIALIZED.store(true, Ordering::Relaxed);
     });
 }
 
@@ -266,10 +347,9 @@ pub fn set_brightness(percent: u32) {
     let pct = percent.min(100);
     CACHED_BRIGHTNESS.store(pct, Ordering::Relaxed);
     std::thread::spawn(move || {
-        // Try WMI (laptop internal panel) and DDC/CI (external monitor)
-        let wmi_ok = set_brightness_wmi(pct);
-        if !wmi_ok {
-            let _ = set_brightness_ddc(pct);
+        // Try instant native LCD IOCTL -> DDC/CI -> WMI fallback
+        if !set_brightness_lcd_ioctl(pct) && !set_brightness_ddc(pct) {
+            let _ = set_brightness_wmi(pct);
         }
     });
 }

@@ -209,6 +209,19 @@ pub fn weather_cache_path() -> PathBuf {
     data_dir().join("weather-cache.json")
 }
 
+pub fn apps_cache_path() -> PathBuf {
+    data_dir().join("apps-cache.json")
+}
+
+pub fn wallpaper_cache_paths() -> (PathBuf, PathBuf, PathBuf) {
+    let dir = data_dir();
+    (
+        dir.join("wallpaper-cache.sig"),
+        dir.join("wallpaper-glass.jpg"),
+        dir.join("wallpaper-lp.jpg"),
+    )
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_path();

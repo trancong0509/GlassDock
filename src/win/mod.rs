@@ -9,17 +9,23 @@ pub mod tray;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT};
+use windows::core::{Interface, BSTR, PCWSTR, VARIANT};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -35,6 +41,11 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Shutdown::{ExitWindowsEx, LockWorkStation, EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ILogonTrigger, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+    TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_RUNLEVEL_LUA, TASK_TRIGGER_LOGON,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
@@ -103,6 +114,7 @@ pub struct DesktopState {
     pub fullscreen_active: bool,
     pub window_behind_dock: bool,
     pub has_visible_app: bool,
+    pub maximized_hwnd: isize,
     pub input_lang: String,
 }
 
@@ -162,6 +174,22 @@ fn set_class_windows_visible(
         }
     }
     changed
+}
+
+/// Returns `true` once Windows Explorer has created the primary taskbar (`Shell_TrayWnd`),
+/// meaning AppBar registration (`SHAppBarMessage`) and System Tray icon creation are ready.
+pub fn is_explorer_taskbar_ready() -> bool {
+    let wide = to_wide("Shell_TrayWnd");
+    unsafe {
+        FindWindowExW(
+            HWND::default(),
+            HWND::default(),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+        )
+        .map(|h| !h.0.is_null())
+        .unwrap_or(false)
+    }
 }
 
 /// Safely hides or restores ALL Windows Taskbars (primary & every secondary monitor).
@@ -833,11 +861,264 @@ pub fn open_uri(uri: &str) {
     }
 }
 
-pub fn set_startup_with_windows(enable: bool) -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(p) => format!("\"{}\"", p.to_string_lossy()),
-        Err(_) => return false,
+const STARTUP_TASK_NAME: &str = "GlassDockAutoStart";
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn enter() -> Option<Self> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr == S_OK || hr == S_FALSE {
+                Some(Self { should_uninit: true })
+            } else if hr == RPC_E_CHANGED_MODE {
+                // Thread is already COM-initialized (e.g. STA) — safe to use without uninitializing.
+                Some(Self { should_uninit: false })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn current_windows_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok().filter(|s| !s.trim().is_empty())?;
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.trim().is_empty()));
+    Some(match domain {
+        Some(d) => format!("{}\\{}", d.trim(), user.trim()),
+        None => user.trim().to_string(),
+    })
+}
+
+fn normalize_exe_cmp(path: &str) -> String {
+    path.trim().trim_matches('"').to_ascii_lowercase()
+}
+
+/// Registers a per-user zero-delay (`PT0S`), Normal-priority (`Priority = 4`) Task Scheduler
+/// `AtLogOn` task (zero Admin/UAC required). This bypasses Windows Explorer's ~10-15s
+/// `StartupDelayInMSec` and the serial `HKCU\Run` queue behind heavy third-party apps.
+fn register_fast_logon_task(exe_path: &Path) -> bool {
+    let Some(_com) = ComGuard::enter() else {
+        return false;
     };
+    let Some(user_id) = current_windows_user_id() else {
+        return false;
+    };
+    let exe_str = exe_path.to_string_lossy().to_string();
+    let work_dir = exe_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    unsafe {
+        let Ok(svc): Result<ITaskService, _> =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let empty = VARIANT::default();
+        if svc.Connect(&empty, &empty, &empty, &empty).is_err() {
+            return false;
+        }
+        let Ok(root) = svc.GetFolder(&BSTR::from("\\")) else {
+            return false;
+        };
+        let Ok(td) = svc.NewTask(0) else {
+            return false;
+        };
+
+        if let Ok(info) = td.RegistrationInfo() {
+            let _ = info.SetAuthor(&BSTR::from("GlassDock"));
+            let _ = info.SetDescription(&BSTR::from(
+                "Zero-delay instant startup for GlassDock macOS Dock & Launcher",
+            ));
+        }
+
+        if let Ok(principal) = td.Principal() {
+            let _ = principal.SetUserId(&BSTR::from(&user_id));
+            let _ = principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN);
+            let _ = principal.SetRunLevel(TASK_RUNLEVEL_LUA);
+        }
+
+        let Ok(settings) = td.Settings() else {
+            return false;
+        };
+        let _ = settings.SetEnabled(VARIANT_TRUE);
+        let _ = settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE);
+        let _ = settings.SetStopIfGoingOnBatteries(VARIANT_FALSE);
+        let _ = settings.SetExecutionTimeLimit(&BSTR::from("PT0S"));
+        let _ = settings.SetPriority(4); // Normal CPU + Normal I/O priority (default 7 is throttled!)
+        let _ = settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+        let _ = settings.SetStartWhenAvailable(VARIANT_TRUE);
+        let _ = settings.SetAllowHardTerminate(VARIANT_FALSE);
+        let _ = settings.SetHidden(VARIANT_FALSE);
+
+        let Ok(triggers) = td.Triggers() else {
+            return false;
+        };
+        let Ok(trigger) = triggers.Create(TASK_TRIGGER_LOGON) else {
+            return false;
+        };
+        let _ = trigger.SetEnabled(VARIANT_TRUE);
+        let Ok(logon): Result<ILogonTrigger, _> = trigger.cast() else {
+            return false;
+        };
+        let _ = logon.SetUserId(&BSTR::from(&user_id));
+        let _ = logon.SetDelay(&BSTR::from("PT0S"));
+
+        let Ok(actions) = td.Actions() else {
+            return false;
+        };
+        let Ok(action) = actions.Create(TASK_ACTION_EXEC) else {
+            return false;
+        };
+        let Ok(exec): Result<IExecAction, _> = action.cast() else {
+            return false;
+        };
+        if exec.SetPath(&BSTR::from(&exe_str)).is_err() {
+            return false;
+        }
+        if !work_dir.is_empty() {
+            let _ = exec.SetWorkingDirectory(&BSTR::from(&work_dir));
+        }
+
+        root.RegisterTaskDefinition(
+            &BSTR::from(STARTUP_TASK_NAME),
+            &td,
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )
+        .is_ok()
+    }
+}
+
+fn delete_fast_logon_task() -> bool {
+    let Some(_com) = ComGuard::enter() else {
+        return false;
+    };
+    unsafe {
+        let Ok(svc): Result<ITaskService, _> =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let empty = VARIANT::default();
+        if svc.Connect(&empty, &empty, &empty, &empty).is_err() {
+            return false;
+        }
+        let Ok(root) = svc.GetFolder(&BSTR::from("\\")) else {
+            return false;
+        };
+        let _ = root.DeleteTask(&BSTR::from(STARTUP_TASK_NAME), 0);
+        true
+    }
+}
+
+fn is_fast_logon_task_current(exe_path: &Path) -> bool {
+    let Some(_com) = ComGuard::enter() else {
+        return false;
+    };
+    let expected = normalize_exe_cmp(&exe_path.to_string_lossy());
+    unsafe {
+        let Ok(svc): Result<ITaskService, _> =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let empty = VARIANT::default();
+        if svc.Connect(&empty, &empty, &empty, &empty).is_err() {
+            return false;
+        }
+        let Ok(root) = svc.GetFolder(&BSTR::from("\\")) else {
+            return false;
+        };
+        let Ok(task) = root.GetTask(&BSTR::from(STARTUP_TASK_NAME)) else {
+            return false;
+        };
+        if task.Enabled().map(|v| v != VARIANT_TRUE).unwrap_or(true) {
+            return false;
+        }
+        let Ok(def) = task.Definition() else {
+            return false;
+        };
+        let Ok(settings) = def.Settings() else {
+            return false;
+        };
+        let mut prio: i32 = 7;
+        let mut disallow_bat = VARIANT_BOOL::default();
+        let mut limit = BSTR::new();
+        if settings.Priority(&mut prio).is_err() || prio > 4 {
+            return false;
+        }
+        if settings.DisallowStartIfOnBatteries(&mut disallow_bat).is_err()
+            || disallow_bat != VARIANT_FALSE
+        {
+            return false;
+        }
+        if settings.ExecutionTimeLimit(&mut limit).is_err()
+            || !limit.to_string().eq_ignore_ascii_case("PT0S")
+        {
+            return false;
+        }
+        let Ok(actions) = def.Actions() else {
+            return false;
+        };
+        let Ok(act) = actions.get_Item(1) else {
+            return false;
+        };
+        let Ok(exec): Result<IExecAction, _> = act.cast() else {
+            return false;
+        };
+        let mut actual_path = BSTR::new();
+        if exec.Path(&mut actual_path).is_err() {
+            return false;
+        }
+        normalize_exe_cmp(&actual_path.to_string()) == expected
+    }
+}
+
+fn has_legacy_run_entry() -> bool {
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let val_name = to_wide("GlassDock");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let exists =
+            RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+fn set_legacy_run_entry(enable: bool, exe_path: Option<&Path>) -> bool {
     unsafe {
         let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let val_name = to_wide("GlassDock");
@@ -854,8 +1135,14 @@ pub fn set_startup_with_windows(enable: bool) -> bool {
             return false;
         }
         let ok = if enable {
-            let wide_val = to_wide(&exe);
-            let bytes = std::slice::from_raw_parts(wide_val.as_ptr() as *const u8, wide_val.len() * 2);
+            let Some(p) = exe_path else {
+                let _ = RegCloseKey(hkey);
+                return false;
+            };
+            let quoted = format!("\"{}\"", p.to_string_lossy());
+            let wide_val = to_wide(&quoted);
+            let bytes =
+                std::slice::from_raw_parts(wide_val.as_ptr() as *const u8, wide_val.len() * 2);
             RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok()
         } else {
             let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
@@ -863,6 +1150,39 @@ pub fn set_startup_with_windows(enable: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+pub fn set_startup_with_windows(enable: bool) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if enable {
+        if register_fast_logon_task(&exe) {
+            // Remove legacy HKCU\Run entry so Windows doesn't spawn a redundant delayed process 25s later.
+            let _ = set_legacy_run_entry(false, None);
+            true
+        } else {
+            // Graceful fallback to HKCU\Run if Task Scheduler service is disabled/locked down.
+            set_legacy_run_entry(true, Some(&exe))
+        }
+    } else {
+        let _ = delete_fast_logon_task();
+        let _ = set_legacy_run_entry(false, None);
+        true
+    }
+}
+
+/// Idempotent background startup upgrade: migrates existing `start_with_windows = true` installs
+/// from slow `HKCU\Run` (15-30s Explorer boot delay) to zero-delay Task Scheduler `AtLogOn`,
+/// and refreshes the task path if the user moved `GlassDock.exe`.
+pub fn ensure_fast_startup_registration() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if !is_fast_logon_task_current(&exe) || has_legacy_run_entry() {
+        let _ = set_startup_with_windows(true);
     }
 }
 
@@ -1117,9 +1437,11 @@ struct OverlapCtx {
     mon_y: i32,
     mon_right: i32,
     mon_bottom: i32,
+    top_bar_bottom: i32,
     dock_top: i32,
     window_behind_dock: bool,
     has_visible_app: bool,
+    maximized_hwnd: isize,
 }
 
 fn rect_substantively_on_monitor(
@@ -1137,6 +1459,34 @@ fn rect_substantively_on_monitor(
     let inter_w = vis.right.min(mon_right) - vis.left.max(mon_x);
     let inter_h = vis.bottom.min(mon_bottom) - vis.top.max(mon_y);
     inter_w >= 80 && inter_h >= 80
+}
+
+fn rect_fills_monitor_workarea(
+    vis: RECT,
+    zoomed: bool,
+    mon_x: i32,
+    mon_y: i32,
+    mon_right: i32,
+    mon_bottom: i32,
+    top_bar_bottom: i32,
+    dock_top: i32,
+) -> bool {
+    if !rect_substantively_on_monitor(vis, mon_x, mon_y, mon_right, mon_bottom) {
+        return false;
+    }
+    let mon_w = (mon_right - mon_x).max(1);
+    let work_h = (dock_top - top_bar_bottom).max(120);
+    let inter_w = vis.right.min(mon_right) - vis.left.max(mon_x);
+    let inter_h = vis.bottom.min(mon_bottom) - vis.top.max(mon_y);
+    if zoomed {
+        // Guard against a window zoomed on an adjacent monitor slightly overlapping
+        return inter_w >= (mon_w * 3) / 4 && inter_h >= (work_h * 3) / 4;
+    }
+    // Also detect borderless/custom-chrome apps manually stretched across the full workarea
+    vis.left <= mon_x + 8
+        && vis.right >= mon_right - 8
+        && vis.top <= top_bar_bottom + 8
+        && vis.bottom >= dock_top - 8
 }
 
 unsafe extern "system" fn overlap_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1190,11 +1540,25 @@ unsafe extern "system" fn overlap_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
                     | "EdgeUiInputTopWndClass"
             ) {
                 ctx.has_visible_app = true;
+                if ctx.maximized_hwnd == 0
+                    && rect_fills_monitor_workarea(
+                        vis,
+                        IsZoomed(hwnd).as_bool(),
+                        ctx.mon_x,
+                        ctx.mon_y,
+                        ctx.mon_right,
+                        ctx.mon_bottom,
+                        ctx.top_bar_bottom,
+                        ctx.dock_top,
+                    )
+                {
+                    ctx.maximized_hwnd = hwnd.0 as isize;
+                }
                 if vis.top < ctx.mon_bottom && vis.bottom > ctx.dock_top {
                     ctx.window_behind_dock = true;
                 }
-                if ctx.has_visible_app && ctx.window_behind_dock {
-                    return BOOL(0); // both flags known — stop early
+                if ctx.has_visible_app && ctx.window_behind_dock && ctx.maximized_hwnd != 0 {
+                    return BOOL(0); // all flags known — stop early
                 }
             }
         }
@@ -1241,15 +1605,18 @@ pub fn check_desktop_state(
         }
     }
 
+    let top_px = compute_reserved_top_px(mon.scale_factor);
     let mut ctx = OverlapCtx {
         our_pid,
         mon_x: mon.x,
         mon_y: mon.y,
         mon_right,
         mon_bottom,
+        top_bar_bottom: mon.y + top_px,
         dock_top: mon_bottom - reserved_px + 2,
         window_behind_dock: false,
         has_visible_app: false,
+        maximized_hwnd: 0,
     };
     unsafe {
         let _ = EnumWindows(Some(overlap_enum_proc), LPARAM(&mut ctx as *mut _ as isize));
@@ -1259,6 +1626,7 @@ pub fn check_desktop_state(
         fullscreen_active,
         window_behind_dock: ctx.window_behind_dock,
         has_visible_app: ctx.has_visible_app,
+        maximized_hwnd: ctx.maximized_hwnd,
         input_lang,
     }
 }
@@ -1339,6 +1707,22 @@ mod tests {
         let app_m1 = RECT { left: -1600, top: 100, right: -400, bottom: 700 };
         assert!(rect_substantively_on_monitor(app_m1, -1920, 0, 0, 864));
         assert!(!rect_substantively_on_monitor(app_m1, 0, 0, 1920, 1080));
+
+        // Floating window must NOT trigger maximized-only backdrop blur
+        let floating = RECT { left: 200, top: 120, right: 1200, bottom: 820 };
+        assert!(!rect_fills_monitor_workarea(floating, false, 0, 0, 1920, 1080, 28, 1034));
+        // Maximized window filling workarea DOES trigger blur on its monitor only
+        assert!(rect_fills_monitor_workarea(chrome, true, 0, 0, 1920, 1080, 28, 1034));
+        assert!(!rect_fills_monitor_workarea(chrome, true, -1920, 0, 0, 864, 35, 818));
+    }
+
+    #[test]
+    fn exe_path_normalizer_handles_quotes_and_case() {
+        assert_eq!(
+            normalize_exe_cmp("\"C:\\Apps\\GlassDock.exe\""),
+            normalize_exe_cmp("c:\\apps\\glassdock.exe")
+        );
+        assert!(current_windows_user_id().is_some());
     }
 }
 

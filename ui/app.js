@@ -106,14 +106,13 @@
       shrinkTimer = setTimeout(() => {
         shrinkTimer = null;
         expanded = false;
-        state.installedApps = [];
         document.getElementById('context-menu-items').replaceChildren();
         send('set_view_expanded', { expanded });
         if (lastPanelSig !== '0|0|') {
           lastPanelSig = '0|0|';
           send('panel_state', { active: false, fullscreen: false, active_flyout: null });
         }
-      }, IS_NATIVE_SHELL ? 240 : 400);
+      }, IS_NATIVE_SHELL ? 180 : 400);
     }
   }
 
@@ -161,6 +160,7 @@
     root.style.setProperty('--bottom-margin', `${d.bottom_margin}px`);
     root.style.setProperty('--taskbar-offset', d.hide_windows_taskbar ? '0px' : '44px');
     root.style.setProperty('--wall-url', `url("http://glassdock.localhost/wallpaper?v=${state.wallVersion}")`);
+    root.style.setProperty('--wall-lp-url', `url("http://glassdock.localhost/wallpaper-lp?v=${state.wallVersion}")`);
 
     document.body.classList.remove('glass-mode-auto', 'glass-mode-wallpaper', 'glass-mode-dark');
     document.body.classList.add(`glass-mode-${d.glass_mode || 'auto'}`);
@@ -769,11 +769,20 @@
     updateFlyoutTriggers();
 
     if (name === 'calendar') {
+      renderCalendar();
       const now = new Date();
       state.calViewYear = now.getFullYear();
       state.calViewMonth = now.getMonth() + 1;
       state.calSelectedKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
       send('get_calendar', { year: state.calViewYear, month: state.calViewMonth });
+    } else if (name === 'weather') {
+      renderWeather();
+    } else if (name === 'audio') {
+      renderAudio();
+      send('refresh_flyout', { name: 'audio' });
+    } else if (name === 'quick') {
+      renderQuickSettings();
+      send('refresh_flyout', { name: 'quick' });
     } else if (name === 'tray') {
       state.trayPinEditMode = false;
       renderTrayFlyout();
@@ -1545,8 +1554,6 @@
     document.getElementById('launchpad-overlay').classList.toggle('open', next);
     // Coordinate with embedded Dynamic Island so Launchpad's Search bar is never overlapped
     send('set_launchpad_open', { open: next });
-    // Switch native input routing before fetching or rebuilding the grid.
-    reportHitRects(true, !next && restoreFocus);
 
     if (next) {
       computeLaunchpadGridDims();
@@ -1556,30 +1563,45 @@
       } else {
         renderLaunchpad();
       }
-      launchpadFocusTimer = setTimeout(() => {
+      // Force synchronous layout while hidden, wait briefly for pre-cached wallpaper/icons (max 45ms, never RAF-deadlocked!)
+      const lpEl = document.getElementById('launchpad-overlay');
+      void lpEl.offsetHeight;
+      let revealed = false;
+      const revealNow = () => {
+        if (revealed || !state.launchpadOpen) return;
+        revealed = true;
+        reportHitRects(true, false);
         if (!state.configsOpen && !state.promptOpen) input.focus({ preventScroll: true });
-      }, 60);
+      };
+      const imgs = Array.from(document.querySelectorAll('#lp-grid img, #lp-categories img'));
+      const waitIcons = imgs.length > 0
+        ? Promise.all(imgs.map((im) => (im.complete ? Promise.resolve() : im.decode().catch(() => {}))))
+        : Promise.resolve();
+      const wallImg = new Image();
+      wallImg.src = `http://glassdock.localhost/wallpaper-lp?v=${state.wallVersion}`;
+      const waitWall = wallImg.complete ? Promise.resolve() : wallImg.decode().catch(() => {});
+      Promise.race([
+        Promise.all([waitWall, waitIcons]),
+        new Promise((res) => setTimeout(res, 55)),
+      ]).then(revealNow);
+      launchpadFocusTimer = setTimeout(revealNow, 65);
     } else {
+      reportHitRects(true, restoreFocus);
       input.blur();
       state.lpQuery = '';
       input.value = '';
       document.getElementById('lp-search-clear').classList.remove('visible');
-      // Smoothly relax any magnified dock icons back to 1.0x
-      startDockAnimationLoop();
-      // Also settle the layout when WebView2 skips transitionend.
+      if (!IS_NATIVE_SHELL) {
+        startDockAnimationLoop();
+      }
       launchpadCleanupTimer = setTimeout(() => {
+        if (state.launchpadOpen) return;
         document.getElementById('lp-grid').replaceChildren();
         document.getElementById('lp-categories').replaceChildren();
         document.getElementById('lp-dots').replaceChildren();
-        syncAllGlassPositions();
+        if (!IS_NATIVE_SHELL) syncAllGlassPositions();
         reportHitRects();
-      }, 360);
-      // Free Launchpad app array from V8 heap after idle close (re-fetches locally in <5ms)
-      launchpadFreeAppsTimer = setTimeout(() => {
-        if (!state.launchpadOpen && !state.configsOpen) {
-          state.installedApps = [];
-        }
-      }, 8000);
+      }, 220);
     }
   }
 
@@ -1666,10 +1688,25 @@
     return unique;
   }
 
+  let lpCatPreviewCacheKey = '';
+  let lpCatPreviewCache = new Map();
+
+  function getCachedCategoryPreviewApps(apps, catId) {
+    const key = `${apps.length}|${state.iconRev}|${(state.config?.pinned_apps || []).length}`;
+    if (key !== lpCatPreviewCacheKey) {
+      lpCatPreviewCacheKey = key;
+      lpCatPreviewCache = new Map();
+    }
+    if (!lpCatPreviewCache.has(catId)) {
+      lpCatPreviewCache.set(catId, pickCategoryPreviewApps(apps, catId));
+    }
+    return lpCatPreviewCache.get(catId);
+  }
+
   function renderLaunchpad() {
-    // Render Color-Tinted Liquid Glass Category Folder Cards with live 4-icon previews
+    // Render Color-Tinted Liquid Glass Category Folder Cards with live 4-icon previews (cached + DocumentFragment)
     const catsWrap = document.getElementById('lp-categories');
-    catsWrap.innerHTML = '';
+    const catsFrag = document.createDocumentFragment();
     const categories = state.config ? state.config.categories : [];
     const counts = { all: state.installedApps.length };
     for (const a of state.installedApps) {
@@ -1681,11 +1718,11 @@
       btn.className = 'cat-card' + (state.lpCategory === cat.id ? ' active' : '');
       btn.style.setProperty('--cat-rgb', catHexToRgb(cat.color));
       const count = counts[cat.id] || 0;
-      const previews = pickCategoryPreviewApps(state.installedApps, cat.id);
+      const previews = getCachedCategoryPreviewApps(state.installedApps, cat.id);
       const previewHtml = previews
         .map(
           (p) =>
-            `<img src="http://glassdock.localhost/icon/${p.icon_key}.png?v=${state.iconRev}" alt="" loading="lazy" onerror="this.style.display='none'" />`
+            `<img src="http://glassdock.localhost/icon/${p.icon_key}.png?v=${state.iconRev}" alt="" decoding="async" onerror="this.style.display='none'" />`
         )
         .join('');
       btn.innerHTML = `
@@ -1717,7 +1754,7 @@
           ]);
         });
       }
-      catsWrap.appendChild(btn);
+      catsFrag.appendChild(btn);
     }
 
     // Rightmost "+ New" category card matching reference layout
@@ -1729,7 +1766,8 @@
       e.stopPropagation();
       openNewCategoryPrompt();
     });
-    catsWrap.appendChild(addBtn);
+    catsFrag.appendChild(addBtn);
+    catsWrap.replaceChildren(catsFrag);
 
     // Filter & paginate app grid
     const filtered = getFilteredLaunchpadApps();
@@ -1740,11 +1778,11 @@
 
     const slice = filtered.slice(state.lpPage * perPage, (state.lpPage + 1) * perPage);
     const grid = document.getElementById('lp-grid');
-    grid.innerHTML = '';
 
     if (slice.length === 0) {
       grid.innerHTML = `<div class="lp-empty">No applications match "${escapeHtml(state.lpQuery || state.lpCategory)}"</div>`;
     } else {
+      const gridFrag = document.createDocumentFragment();
       for (const app of slice) {
         const card = document.createElement('button');
         card.className = 'lp-app-card';
@@ -1754,7 +1792,7 @@
         const img = document.createElement('img');
         img.src = `http://glassdock.localhost/icon/${app.icon_key}.png?v=${state.iconRev}`;
         img.alt = app.name;
-        img.loading = 'lazy';
+        img.decoding = 'async';
         img.onerror = () => {
           img.style.display = 'none';
           iconDiv.innerHTML = makeInitialBadge(app.name);
@@ -1777,8 +1815,9 @@
           e.stopPropagation();
           openLaunchpadAppContextMenu(e, app);
         });
-        grid.appendChild(card);
+        gridFrag.appendChild(card);
       }
+      grid.replaceChildren(gridFrag);
     }
 
     // Pagination dots
@@ -2196,7 +2235,7 @@
           <button id="btn-sys-reset" class="cfg-btn danger">Reset Defaults</button>
         </div>
         <div style="text-align:center;font-size:11px;color:var(--text-muted);padding-top:6px">
-          GlassDock v1.0.0 · Embedded Dynamic Island powered by DynamicRust (AndrewQng) · GPL-3.0
+          GlassDock v1.0.1 · Embedded Dynamic Island powered by DynamicRust (AndrewQng) · GPL-3.0
         </div>
       `;
 
@@ -2688,18 +2727,19 @@
         state.weather = payload.weather || state.weather;
         state.calendar = payload.calendar || state.calendar;
         state.wallVersion = payload.wallpaper_version || 1;
-        renderImePill();
-        renderPinnedTrayBar();
         applyConfigVisuals(true);
-        renderDock();
-        renderWeather();
-        renderMedia();
-        renderAudio();
-        renderQuickSettings();
-        renderCalendar();
-        updateClock();
+        if (!IS_NATIVE_SHELL) {
+          renderImePill();
+          renderPinnedTrayBar();
+          renderDock();
+          renderWeather();
+          renderMedia();
+          renderAudio();
+          renderQuickSettings();
+          renderCalendar();
+          updateClock();
+        }
         if (state.launchpadOpen) renderLaunchpad();
-        // Lazy-load /api/apps only when Launchpad or System tab is actually opened (saves V8 heap at startup)
         break;
 
       case 'dock_update':

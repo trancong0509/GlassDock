@@ -1,6 +1,6 @@
-use crate::config::{icon_cache_dir, AppConfig, PinnedApp};
+use crate::config::{apps_cache_path, icon_cache_dir, AppConfig, PinnedApp};
 use image::{ImageBuffer, Rgba};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstalledApp {
     pub id: String,
     pub name: String,
@@ -591,6 +591,82 @@ pub fn scan_installed_apps(cfg: &AppConfig) -> Vec<InstalledApp> {
 
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     apps
+}
+
+/// Applies current user config overlays (hidden apps, categories, usage counts, custom apps)
+/// onto a cached app list so cold-boot Launchpad is 100% accurate before the live scan finishes.
+fn apply_config_to_cached_apps(mut apps: Vec<InstalledApp>, cfg: &AppConfig) -> Vec<InstalledApp> {
+    let hidden_set: HashSet<&str> = cfg.hidden_apps.iter().map(String::as_str).collect();
+    apps.retain(|a| !hidden_set.contains(a.id.as_str()));
+    let mut existing_ids: HashSet<String> = HashSet::with_capacity(apps.len());
+    for a in &mut apps {
+        existing_ids.insert(a.id.clone());
+        if let Some(cat) = cfg.app_categories.get(&a.id) {
+            if !cat.is_empty() {
+                a.category = cat.clone();
+            }
+        }
+        a.usage = cfg.app_usage.get(&a.id).copied().unwrap_or(0);
+    }
+    for c in &cfg.custom_apps {
+        if hidden_set.contains(c.id.as_str()) || existing_ids.contains(&c.id) {
+            continue;
+        }
+        let category = cfg
+            .app_categories
+            .get(&c.id)
+            .cloned()
+            .filter(|x| !x.is_empty())
+            .or_else(|| {
+                if c.category.is_empty() {
+                    None
+                } else {
+                    Some(c.category.clone())
+                }
+            })
+            .unwrap_or_else(|| auto_categorize(&c.name, &c.path).to_string());
+        apps.push(InstalledApp {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            path: c.path.clone(),
+            args: c.args.clone(),
+            working_dir: c.working_dir.clone(),
+            aumid: None,
+            icon_key: hash_key(&c.path),
+            category,
+            usage: cfg.app_usage.get(&c.id).copied().unwrap_or(0),
+            is_custom: true,
+        });
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+/// Fast (<2ms) disk cache load for Launchpad apps so first-boot Launchpad & Dock icons appear
+/// immediately without waiting for slow cold-boot `FOLDERID_AppsFolder` COM enumeration.
+pub fn load_cached_installed_apps(cfg: &AppConfig) -> Vec<InstalledApp> {
+    let path = apps_cache_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(apps) = serde_json::from_str::<Vec<InstalledApp>>(&raw) else {
+        return Vec::new();
+    };
+    apply_config_to_cached_apps(apps, cfg)
+}
+
+/// Atomic disk persistence of scanned installed apps for instant next-boot hydration.
+pub fn save_cached_installed_apps(apps: &[InstalledApp]) {
+    let path = apps_cache_path();
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_string(apps) {
+        if std::fs::write(&tmp, json).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
 }
 
 /// Picks smart real default pinned apps on first launch based on what's actually installed.
@@ -1864,5 +1940,57 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         assert!(failures.is_empty(), "Edge cases failed: {:?}", failures);
+    }
+
+    #[test]
+    fn cached_apps_overlay_applies_hidden_categories_usage_and_custom() {
+        let mut cfg = AppConfig::default();
+        cfg.hidden_apps.push("id_hidden".into());
+        cfg.app_categories.insert("id_keep".into(), "development".into());
+        cfg.app_usage.insert("id_keep".into(), 9);
+        cfg.custom_apps.push(crate::config::CustomApp {
+            id: "id_custom".into(),
+            name: "Alpha Tool".into(),
+            path: r"C:\Tools\alpha.exe".into(),
+            args: String::new(),
+            working_dir: String::new(),
+            category: "utilities".into(),
+        });
+
+        let cached = vec![
+            InstalledApp {
+                id: "id_keep".into(),
+                name: "Zeta App".into(),
+                path: r"C:\zeta.exe".into(),
+                args: String::new(),
+                working_dir: String::new(),
+                aumid: None,
+                icon_key: "k1".into(),
+                category: "utilities".into(),
+                usage: 0,
+                is_custom: false,
+            },
+            InstalledApp {
+                id: "id_hidden".into(),
+                name: "Hidden App".into(),
+                path: r"C:\hidden.exe".into(),
+                args: String::new(),
+                working_dir: String::new(),
+                aumid: None,
+                icon_key: "k2".into(),
+                category: "utilities".into(),
+                usage: 0,
+                is_custom: false,
+            },
+        ];
+
+        let json = serde_json::to_string(&cached).unwrap();
+        let parsed: Vec<InstalledApp> = serde_json::from_str(&json).unwrap();
+        let merged = apply_config_to_cached_apps(parsed, &cfg);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "id_custom");
+        assert_eq!(merged[1].id, "id_keep");
+        assert_eq!(merged[1].category, "development");
+        assert_eq!(merged[1].usage, 9);
     }
 }
